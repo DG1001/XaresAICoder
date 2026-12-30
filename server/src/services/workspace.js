@@ -1059,7 +1059,7 @@ class WorkspaceService {
       // Remove project metadata for cleaned up workspaces
       for (const [projectId, project] of this.projects) {
         const dockerStatus = await runtime.getWorkspaceStatus(projectId);
-        if (dockerStatus.status === 'not_found') {
+        if (dockerStatus.status === 'not_found' && !dockerStatus.filesKept) {
           this.projects.delete(projectId);
           removedCount++;
         }
@@ -1113,8 +1113,8 @@ class WorkspaceService {
       }
 
       console.log(`Loading projects from disk...`);
-      await runtime.recoverInterruptedRebuilds().catch(error =>
-        console.error('Checking for interrupted rebuilds failed:', error.message));
+      await runtime.recoverInterrupted().catch(error =>
+        console.error('Checking for interrupted snapshots and rebuilds failed:', error.message));
       
       // Load projects and verify they still exist in Docker
       for (const [projectId, projectData] of Object.entries(projectsData)) {
@@ -1122,7 +1122,9 @@ class WorkspaceService {
           // Check if container still exists
           const dockerStatus = await runtime.getWorkspaceStatus(projectId);
           
-          if (dockerStatus.status !== 'not_found') {
+          // Without its container a project stays only while its files exist:
+          // deleting it in the dashboard then deletes them
+          if (dockerStatus.status !== 'not_found' || dockerStatus.filesKept) {
             // Restore project data with password hash intact
             const project = {
               ...projectData,

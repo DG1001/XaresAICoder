@@ -8,6 +8,25 @@ const SERVICES = {
   mitmproxy: { label: 'mitmproxy', match: 'mitmproxy-logger' }
 };
 
+// Directories of a workspace that live on volumes: volume suffix -> path
+const VOLUME_PATHS = { files: '/workspace', home: '/home/coder' };
+// On the volumes; the value is the project id
+const WORKSPACE_LABEL = 'xares-aicoder.workspace';
+// Name of the helper container that prepares a clone snapshot. Not a label:
+// a commit passes labels on to the image, and so to every clone.
+const SNAPSHOT_HELPER_PREFIX = 'snapshot-helper-';
+
+// Runs before CLONE_CLEANUP_SCRIPT when the source has volumes (mounted under
+// /mnt/source): a commit leaves volumes out, so the image still has its own
+// files at these paths.
+const COPY_VOLUMES_SCRIPT = `
+for pair in files:/workspace home:/home/coder; do
+  from="/mnt/source/\${pair%%:*}"; to="\${pair#*:}"
+  [ -d "$from" ] || continue
+  find "$to" -mindepth 1 -delete && cp -a "$from/." "$to/" || { echo "copying $to failed"; exit 1; }
+done
+`;
+
 // IPv4 address <-> number. Arithmetic instead of bit operators, which work on
 // signed 32-bit integers.
 function ipv4ToInt(ip) {
@@ -44,8 +63,9 @@ class DockerRuntime extends WorkspaceRuntime {
     // 'default' = Docker's default seccomp profile; 'unconfined' only if some
     // tool really needs syscalls the default profile blocks
     this.seccompMode = process.env.WORKSPACE_SECCOMP === 'unconfined' ? 'unconfined' : 'default';
-    // Per-workspace writable layer limit (e.g. '20G'); only enforceable on
-    // overlay2 backed by xfs with project quotas (see getHostCapabilities)
+    // Limit (e.g. '20G') for the writable layer and for each volume of a
+    // workspace; only enforceable on overlay2 backed by xfs with project
+    // quotas (see getHostCapabilities)
     this.diskLimit = (process.env.WORKSPACE_DISK_LIMIT || '').trim();
     // Docker log rotation, same values as the compose services
     this.logConfig = {
@@ -56,6 +76,10 @@ class DockerRuntime extends WorkspaceRuntime {
       }
     };
     this.hostCapabilities = null;
+    // Workspaces paused for a snapshot: projectId -> { count, ready, ending }
+    this.pauses = new Map();
+    // Sizes of all volumes, read at most every 30 s: { at, sizes: Promise<Map> }
+    this.volumeSizeCache = null;
     // Security and isolation configuration
     this.securityConfig = {
       pidsLimit: parseInt(process.env.CONTAINER_PIDS_LIMIT) || 2048,
@@ -157,6 +181,7 @@ class DockerRuntime extends WorkspaceRuntime {
     sudoEnabled = this.workspaceSudoEnabled,
     proxyIp = null,
     hostCapabilities = { ncpu: null, memTotal: null, diskQuota: false },
+    volumes = false,
     ...setup
   }) {
     const containerName = `workspace-${projectId}`;
@@ -209,6 +234,9 @@ class DockerRuntime extends WorkspaceRuntime {
           // Docker's default seccomp profile unless explicitly configured otherwise
           ...(this.seccompMode === 'unconfined' ? ['seccomp=unconfined'] : [])
         ],
+        // Files on volumes: Docker creates them with the container and fills
+        // them with what the image has at these paths
+        ...(volumes && { Mounts: this.workspaceMounts(projectId, hostCapabilities) }),
         // Limit the container's writable layer where the host supports it
         ...(this.diskLimit && hostCapabilities.diskQuota && {
           StorageOpt: { size: this.diskLimit }
@@ -262,6 +290,55 @@ class DockerRuntime extends WorkspaceRuntime {
     return { containerName, spec };
   }
 
+  volumeName(projectId, kind) {
+    return `workspace-${projectId}-${kind}`;
+  }
+
+  workspaceMounts(projectId, hostCapabilities) {
+    const limited = this.diskLimit && hostCapabilities.diskQuota;
+    return Object.entries(VOLUME_PATHS).map(([kind, path]) => ({
+      Type: 'volume',
+      Source: this.volumeName(projectId, kind),
+      Target: path,
+      VolumeOptions: {
+        Labels: { [WORKSPACE_LABEL]: projectId },
+        ...(limited && { DriverConfig: { Name: 'local', Options: { size: this.diskLimit } } })
+      }
+    }));
+  }
+
+  // The volumes a container has at the paths of VOLUME_PATHS (none for clones
+  // and for workspaces from before the volumes): [{ kind, name }]
+  volumesOf(containerInfo) {
+    return Object.entries(VOLUME_PATHS).flatMap(([kind, path]) => {
+      const mount = (containerInfo.Mounts || []).find(m => m.Type === 'volume' && m.Destination === path);
+      return mount ? [{ kind, name: mount.Name }] : [];
+    });
+  }
+
+  async hasVolumes(projectId) {
+    for (const kind of Object.keys(VOLUME_PATHS)) {
+      try {
+        await this.docker.getVolume(this.volumeName(projectId, kind)).inspect();
+        return true;
+      } catch (error) {
+        if (error.statusCode !== 404) throw error;
+      }
+    }
+    return false;
+  }
+
+  // Deletes the workspace's files
+  async removeVolumes(projectId) {
+    for (const kind of Object.keys(VOLUME_PATHS)) {
+      try {
+        await this.docker.getVolume(this.volumeName(projectId, kind)).remove();
+      } catch (error) {
+        if (error.statusCode !== 404) throw error;
+      }
+    }
+  }
+
   async createWorkspace(projectId, projectType, options = {}) {
     try {
       const containerName = `workspace-${projectId}`;
@@ -274,6 +351,7 @@ class DockerRuntime extends WorkspaceRuntime {
         ...options,
         image: this.codeServerImage,
         projectType,
+        volumes: true,
         hostCapabilities: await this.getHostCapabilities()
       });
       const container = await this.docker.createContainer(spec);
@@ -434,39 +512,56 @@ class DockerRuntime extends WorkspaceRuntime {
     }
   }
 
+  // Map volume name -> bytes, with at least the given volumes if they exist.
+  // Docker measures all volumes for one request, and the dashboard asks for
+  // every workspace at once: one measurement for all, reused for 30 s.
+  async volumeSizes(names) {
+    const known = this.volumeSizeCache;
+    if (known && Date.now() - known.at < 30000) {
+      const sizes = await known.sizes;
+      if (names.every(name => sizes.has(name))) return sizes;
+    }
+    // Another request may have started a new measurement meanwhile
+    if (!this.volumeSizeCache || this.volumeSizeCache === known) {
+      const entry = { at: Date.now(), sizes: this.measureVolumes() };
+      this.volumeSizeCache = entry;
+      entry.sizes.catch(() => { if (this.volumeSizeCache === entry) this.volumeSizeCache = null; });
+    }
+    return this.volumeSizeCache.sizes;
+  }
+
+  async measureVolumes() {
+    // docker.df() has no type filter and would measure images and containers too
+    const data = await new Promise((resolve, reject) => {
+      this.docker.modem.dial({
+        path: '/system/df?',
+        method: 'GET',
+        options: { type: 'volume' },
+        statusCodes: { 200: true, 400: 'bad parameter', 500: 'server error' }
+      }, (error, result) => (error ? reject(error) : resolve(result)));
+    });
+    // Size is -1 where Docker does not know it
+    return new Map((data.Volumes || []).map(v => [v.Name, Math.max(0, (v.UsageData || {}).Size || 0)]));
+  }
+
+  // What the workspace adds to the disk: its writable layer (SizeRw) and its
+  // volumes; the total includes the image, which workspaces share
   async getContainerDiskUsage(projectId) {
     const containerName = `workspace-${projectId}`;
 
     try {
-      const container = this.docker.getContainer(containerName);
-
-      // Use Docker's native container inspect with size information
-      // This is much more reliable than executing du commands inside containers
-      const containerInfo = await container.inspect({ size: true });
-
-      if (containerInfo.SizeRw !== undefined) {
-        // SizeRw = size of the writable layer (user data)
-        // SizeRootFs = total size including read-only layers (base image + user data)
-        // For workspace usage, SizeRw is most relevant as it represents user-created data
-        const userDataSize = containerInfo.SizeRw || 0;
-        const totalSize = containerInfo.SizeRootFs || 0;
-
-        return {
-          bytes: userDataSize,
-          totalBytes: totalSize,
-          readable: this.formatBytes(userDataSize),
-          totalReadable: this.formatBytes(totalSize)
-        };
-      }
-
-      // Fallback if size information is not available
+      const info = await this.docker.getContainer(containerName).inspect({ size: true });
+      const volumes = this.volumesOf(info);
+      const sizes = volumes.length > 0 ? await this.volumeSizes(volumes.map(v => v.name)) : new Map();
+      const volumeBytes = volumes.reduce((sum, v) => sum + (sizes.get(v.name) || 0), 0);
+      const bytes = (info.SizeRw || 0) + volumeBytes;
+      const totalBytes = (info.SizeRootFs || 0) + volumeBytes;
       return {
-        bytes: 0,
-        totalBytes: 0,
-        readable: 'Unknown',
-        totalReadable: 'Unknown'
+        bytes,
+        totalBytes,
+        readable: this.formatBytes(bytes),
+        totalReadable: this.formatBytes(totalBytes)
       };
-
     } catch (error) {
       console.error(`Error getting disk usage for container ${containerName}:`, error.message);
       return {
@@ -475,46 +570,6 @@ class DockerRuntime extends WorkspaceRuntime {
         readable: 'Unknown',
         totalReadable: 'Unknown'
       };
-    }
-  }
-
-  async getAllWorkspaceContainerSizes() {
-    try {
-      // Get all containers with size information in a single API call
-      // Much more efficient than calling inspect on each container individually
-      const containers = await this.docker.listContainers({
-        all: true,
-        size: true,
-        filters: {
-          name: ['workspace-']  // Only get workspace containers
-        }
-      });
-
-      const sizeMap = new Map();
-
-      containers.forEach(container => {
-        // Extract project ID from container name (format: workspace-{projectId})
-        const containerName = container.Names[0]?.replace(/^\//, ''); // Remove leading slash
-        const projectIdMatch = containerName?.match(/^workspace-(.+)$/);
-
-        if (projectIdMatch) {
-          const projectId = projectIdMatch[1];
-          const userDataSize = container.SizeRw || 0;
-          const totalSize = container.SizeRootFs || 0;
-
-          sizeMap.set(projectId, {
-            bytes: userDataSize,
-            totalBytes: totalSize,
-            readable: this.formatBytes(userDataSize),
-            totalReadable: this.formatBytes(totalSize)
-          });
-        }
-      });
-
-      return sizeMap;
-    } catch (error) {
-      console.error('Error getting batch container sizes:', error.message);
-      return new Map();
     }
   }
 
@@ -604,9 +659,10 @@ class DockerRuntime extends WorkspaceRuntime {
         }
       };
     } catch (error) {
-      // Container doesn't exist
+      // Container doesn't exist; its files may still be there on the volumes
       if (error.statusCode === 404) {
-        return { status: 'not_found' };
+        const filesKept = await this.hasVolumes(projectId).catch(() => true);
+        return { status: 'not_found', filesKept };
       }
       console.error(`Error inspecting container for project ${projectId}:`, error);
       return { status: 'error', error: error.message };
@@ -961,9 +1017,11 @@ class DockerRuntime extends WorkspaceRuntime {
    * Runs CLONE_CLEANUP_SCRIPT once in a throwaway container (as root, no
    * network) and commits the result. The commit also restores the base
    * image's entrypoint/cmd/user, which an export/import snapshot would lack.
+   * Files on volumes of the source are copied into the image first;
+   * onFilesRead is called once the source is no longer needed.
    * Removes the raw snapshot; returns the sanitized image name.
    */
-  async sanitizeSnapshot(rawImage, { keepAiLogins = false } = {}) {
+  async sanitizeSnapshot(rawImage, { keepAiLogins = false, volumes = [], onFilesRead = null } = {}) {
     const [repo] = rawImage.split(':');
     const sanitizedTag = `clean-${Date.now()}`;
     const sanitizedImage = `${repo}:${sanitizedTag}`;
@@ -976,16 +1034,27 @@ class DockerRuntime extends WorkspaceRuntime {
     }
 
     const temp = await this.docker.createContainer({
+      name: SNAPSHOT_HELPER_PREFIX + rawImage.replace(':', '-'),
       Image: rawImage,
       Entrypoint: ['/bin/sh', '-c'],
-      Cmd: [CLONE_CLEANUP_SCRIPT],
+      Cmd: [(volumes.length > 0 ? COPY_VOLUMES_SCRIPT : '') + CLONE_CLEANUP_SCRIPT],
       User: 'root',
       Env: [`KEEP_AI_LOGINS=${keepAiLogins ? 1 : 0}`],
-      HostConfig: { NetworkMode: 'none' }
+      HostConfig: {
+        NetworkMode: 'none',
+        ...(volumes.length > 0 && {
+          // tmpfs: the mount points do not end up in the committed image
+          Tmpfs: { '/mnt': '' },
+          Mounts: volumes.map(v => ({
+            Type: 'volume', Source: v.name, Target: `/mnt/source/${v.kind}`, ReadOnly: true
+          }))
+        })
+      }
     });
     try {
       await temp.start();
       const { StatusCode } = await temp.wait();
+      if (onFilesRead) await onFilesRead();
       const logs = (await temp.logs({ stdout: true, stderr: true })).toString('utf8');
       if (StatusCode !== 0 || !logs.includes('cleanup-done')) {
         throw new Error(`clone cleanup failed (exit ${StatusCode}): ${logs.slice(-500)}`);
@@ -1010,8 +1079,57 @@ class DockerRuntime extends WorkspaceRuntime {
 
   // Image name of a snapshot without the source workspace's credentials
   async createSnapshot(projectId, { keepAiLogins = false } = {}) {
-    const rawImage = await this.commitContainer(projectId);
-    return this.sanitizeSnapshot(rawImage, { keepAiLogins });
+    const info = await this.docker.getContainer(`workspace-${projectId}`).inspect();
+    const volumes = this.volumesOf(info);
+    // Without volumes the commit has all files and pauses the source itself
+    const resume = volumes.length > 0 ? await this.pauseForSnapshot(projectId) : async () => {};
+    try {
+      const rawImage = await this.commitContainer(projectId);
+      return await this.sanitizeSnapshot(rawImage, { keepAiLogins, volumes, onFilesRead: resume });
+    } finally {
+      await resume();
+    }
+  }
+
+  // Pauses a running workspace so its files do not change while they are
+  // copied. Snapshots of the same workspace at the same time share the pause:
+  // the last one to finish ends it. Resolves the function that gives it up.
+  async pauseForSnapshot(projectId) {
+    const container = this.docker.getContainer(`workspace-${projectId}`);
+    let pause = this.pauses.get(projectId);
+    while (pause && pause.ending) {
+      await pause.ending;
+      pause = this.pauses.get(projectId);
+    }
+    if (!pause) {
+      pause = {
+        count: 0,
+        ready: container.pause().catch(error => {
+          // Not running: nothing changes the files
+          if (error.statusCode !== 409) console.warn(`Could not pause workspace-${projectId}: ${error.message}`);
+        })
+      };
+      this.pauses.set(projectId, pause);
+    }
+    pause.count++;
+    await pause.ready;
+    let released = false;
+    return async () => {
+      if (released) return;
+      released = true;
+      if (--pause.count > 0) return;
+      pause.ending = this.resumeContainer(container).finally(() => this.pauses.delete(projectId));
+      await pause.ending;
+    };
+  }
+
+  // Ends a pause; no error if the container was stopped or removed meanwhile
+  async resumeContainer(container) {
+    try {
+      if ((await container.inspect()).State.Paused) await container.unpause();
+    } catch (error) {
+      if (error.statusCode !== 404) console.error(`Could not resume container ${container.id}: ${error.message}`);
+    }
   }
 
   async removeSnapshot(imageName) {
@@ -1021,6 +1139,8 @@ class DockerRuntime extends WorkspaceRuntime {
   /**
    * Create a clone container from a committed snapshot image.
    * Similar to createWorkspace but uses the snapshot and skips project initialization.
+   * No volumes: clones share the files of the snapshot image and only store
+   * what they change, while volumes would hold a full copy per clone.
    */
   async createClone(projectId, snapshotImage, options = {}) {
     try {
@@ -1116,7 +1236,8 @@ class DockerRuntime extends WorkspaceRuntime {
   /**
    * New container for a workspace with other resources, from a snapshot of
    * the old one: Docker cannot change ShmSize of an existing container, and
-   * the workspace's files live in the container. Keeps name, environment
+   * installed packages (without volumes all files) live in the container.
+   * Volumes move to the new container. Keeps name, environment
    * (password, Forgejo token), network address and all other settings; the
    * workspace is stopped for it and started again if it was running. On
    * failure the old container comes back. Returns { status }.
@@ -1151,6 +1272,11 @@ class DockerRuntime extends WorkspaceRuntime {
         Labels: c.Labels,
         HostConfig: {
           ...info.HostConfig,
+          // The same volumes; Docker must not fill an emptied one from the image
+          ...(info.HostConfig.Mounts && {
+            Mounts: info.HostConfig.Mounts.map(m => (m.Type !== 'volume' ? m
+              : { ...m, VolumeOptions: { ...m.VolumeOptions, NoCopy: true } }))
+          }),
           Memory: memory,
           MemorySwap: 2 * memory,
           NanoCpus: this.cpuCoresToNanoCpus(cpuCores, (await this.getHostCapabilities()).ncpu),
@@ -1191,6 +1317,29 @@ class DockerRuntime extends WorkspaceRuntime {
       }
     } catch (error) {
       console.warn(`Could not clean up snapshots of ${repo}: ${error.message}`);
+    }
+  }
+
+  async recoverInterrupted() {
+    await this.recoverInterruptedSnapshots().catch(error =>
+      console.error('Checking for interrupted snapshots failed:', error.message));
+    await this.recoverInterruptedRebuilds();
+  }
+
+  // A snapshot interrupted by a server restart leaves its helper container
+  // (which holds on to the volumes) and the source paused. Nothing else on
+  // the platform pauses workspaces.
+  async recoverInterruptedSnapshots() {
+    const helpers = await this.docker.listContainers({ all: true, filters: { name: [SNAPSHOT_HELPER_PREFIX] } });
+    for (const c of helpers.filter(h => h.Names.some(n => n.startsWith(`/${SNAPSHOT_HELPER_PREFIX}`)))) {
+      await this.docker.getContainer(c.Id).remove({ force: true }).catch(e =>
+        console.warn(`Could not remove snapshot helper ${c.Id}: ${e.message}`));
+      if (/^clone-snapshot-.*:raw-/.test(c.Image)) await this.removeSnapshotImage(c.Image);
+    }
+    const paused = await this.docker.listContainers({ filters: { status: ['paused'], name: ['workspace-'] } });
+    for (const c of paused.filter(p => p.Names.some(n => n.startsWith('/workspace-')))) {
+      await this.resumeContainer(this.docker.getContainer(c.Id));
+      console.warn(`Resumed ${c.Names[0].replace(/^\//, '')} after an interrupted snapshot`);
     }
   }
 
@@ -1274,30 +1423,27 @@ class DockerRuntime extends WorkspaceRuntime {
   }
 
   async removeWorkspace(projectId) {
-    const containerName = `workspace-${projectId}`;
-    
     try {
-      // Try to get container by name from Docker API
-      const container = this.docker.getContainer(containerName);
+      const container = this.docker.getContainer(`workspace-${projectId}`);
       const containerInfo = await container.inspect();
-      
+
       if (containerInfo.State.Running) {
         await container.stop();
       }
-      
+
       await container.remove();
-      this.activeContainers.delete(projectId);
-      await this.removeRebuildImages(projectId);
-      return { success: true };
     } catch (error) {
-      if (error.statusCode === 404) {
-        // Container already doesn't exist, consider it success
-        this.activeContainers.delete(projectId);
-        await this.removeRebuildImages(projectId);
-        return { success: true };
-      }
-      throw new Error(`Failed to stop workspace: ${error.message}`);
+      // Container already doesn't exist: its volumes may
+      if (error.statusCode !== 404) throw new Error(`Failed to stop workspace: ${error.message}`);
     }
+    this.activeContainers.delete(projectId);
+    await this.removeRebuildImages(projectId);
+    try {
+      await this.removeVolumes(projectId);
+    } catch (error) {
+      throw new Error(`Failed to delete the files of the workspace: ${error.message}`);
+    }
+    return { success: true };
   }
 
   // Network validation and recovery methods
@@ -1530,7 +1676,7 @@ class DockerRuntime extends WorkspaceRuntime {
   }
 
   // Docker host facts needed for limits, read once: CPU count (NanoCpus must
-  // not exceed it) and whether per-container disk quotas are supported.
+  // not exceed it) and whether disk quotas (container, volumes) are supported.
   async getHostCapabilities() {
     if (this.hostCapabilities) return this.hostCapabilities;
     try {
@@ -1540,7 +1686,7 @@ class DockerRuntime extends WorkspaceRuntime {
       const diskQuota = info.Driver === 'overlay2' && status['Backing Filesystem'] === 'xfs';
       if (this.diskLimit && !diskQuota) {
         console.warn(`WORKSPACE_DISK_LIMIT=${this.diskLimit} is ignored: storage driver ${info.Driver} on ` +
-          `${status['Backing Filesystem'] || 'unknown'} does not support per-container quotas (needs overlay2 on xfs with pquota)`);
+          `${status['Backing Filesystem'] || 'unknown'} does not support disk quotas (needs overlay2 on xfs with pquota)`);
       }
       this.hostCapabilities = { ncpu: info.NCPU || null, memTotal: info.MemTotal || null, diskQuota };
     } catch (error) {
