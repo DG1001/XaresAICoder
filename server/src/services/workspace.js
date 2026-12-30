@@ -1,7 +1,9 @@
 const { v4: uuidv4 } = require('uuid');
 const path = require('path');
 const bcrypt = require('bcryptjs');
-const dockerService = require('./docker');
+const runtime = require('./runtime');
+const { sizeToBytes } = require('./runtime/base');
+const proxyLogs = require('./proxyLogs');
 const gitService = require('./git');
 const { writeJsonAtomic, readJson } = require('./persistence');
 
@@ -118,7 +120,7 @@ class WorkspaceService {
     for (const p of this.projects.values()) {
       if (p !== project && p.proxyIp) taken.add(p.proxyIp);
     }
-    project.proxyIp = await dockerService.allocateProxyIp(project.proxyMode, taken);
+    project.proxyIp = await runtime.allocateProxyIp(project.proxyMode, taken);
     project.proxyIpSince = new Date();
     return project.proxyIp;
   }
@@ -128,7 +130,14 @@ class WorkspaceService {
   async getProxyIp(projectId) {
     const project = this.projects.get(projectId);
     if (!project || (project.proxyMode || 'none') === 'none') return null;
-    return project.proxyIp || await dockerService.getWorkspaceIPAddress(projectId);
+    return project.proxyIp || await runtime.getWorkspaceIPAddress(projectId);
+  }
+
+  // For a new workspace: addresses are reused, so what an earlier workspace
+  // left under this one goes before it generates traffic (keeps the domains
+  // recorded during initialization)
+  resetProxyLogsHook(projectId, proxyMode = 'none') {
+    return proxyMode === 'none' ? null : () => proxyLogs.resetForWorkspace(projectId);
   }
 
   // Since when the workspace has owned its proxy IP (older squid lines
@@ -149,11 +158,11 @@ class WorkspaceService {
         if (mode === 'none') continue;
         try {
           if (project.proxyIp) {
-            const { subnet } = await dockerService.getProxyNetworkInfo(mode);
+            const { subnet } = await runtime.getProxyNetworkInfo(mode);
             // Subnet changed in .env: the stored address is no longer valid
-            if (dockerService.ipInSubnet(project.proxyIp, subnet)) continue;
+            if (runtime.ipInSubnet(project.proxyIp, subnet)) continue;
           }
-          const current = await dockerService.getCurrentProxyIp(project.projectId, mode);
+          const current = await runtime.getCurrentProxyIp(project.projectId, mode);
           const claimed = [...this.projects.values()].some(p => p !== project && p.proxyIp === current);
           if (current && !claimed) {
             project.proxyIp = current;
@@ -170,10 +179,10 @@ class WorkspaceService {
     await this.saveProjectsToDisk();
     // A new address may have belonged to a deleted workspace
     for (const ip of fresh) {
-      await dockerService.resetProxyLogsForIp(ip).catch(e =>
+      await proxyLogs.resetForIp(ip).catch(e =>
         console.warn(`Could not reset proxy logs for ${ip}: ${e.message}`));
     }
-    await dockerService.migrateWorkspaceNetworks(this.projects.values());
+    await runtime.migrateWorkspaceNetworks(this.projects.values());
   }
 
   // Workspaces created before per-workspace Forgejo users work with the
@@ -198,7 +207,7 @@ class WorkspaceService {
     await this.saveProjectsToDisk();
     for (const project of this.projects.values()) {
       if (!project.forgejoMigrationPending) continue;
-      const { status } = await dockerService.getProjectStatus(project.projectId).catch(() => ({}));
+      const { status } = await runtime.getWorkspaceStatus(project.projectId).catch(() => ({}));
       if (status !== 'running') continue;
       await this.completeForgejoMigration(project).catch(e =>
         console.warn(`Forgejo migration of ${project.projectId} failed: ${e.message}`));
@@ -215,7 +224,7 @@ class WorkspaceService {
     const user = project.forgejoUser;
     const token = await gitService.issueToken(user);
     const admin = gitService.adminUser;
-    const remotes = await dockerService.listForgejoRemotes(project.projectId);
+    const remotes = await runtime.listForgejoRemotes(project.projectId);
 
     const usedElsewhere = repo => [...this.projects.values()].some(p =>
       p !== project && p.clonedFrom !== project.projectId &&
@@ -233,14 +242,14 @@ class WorkspaceService {
             : (await gitService.repoExists(user, remote.repo) ? gitService.repoInfo(user, remote.repo) : null);
         } else if (remote.name === 'origin') {
           const repo = await gitService.createRepoForUser(user, remote.repo, `Own copy of ${admin}/${remote.repo} (${project.projectName})`);
-          await dockerService.pushToOwnRepo(project.projectId, gitService.remoteUrl(user, token, repo.owner, repo.name));
+          await runtime.pushToOwnRepo(project.projectId, gitService.remoteUrl(user, token, repo.owner, repo.name));
           project.gitRepository = { ...repo, private: true };
           console.log(`Forgejo migration: ${project.projectName} got its own repository ${repo.fullName}`);
           continue;
         }
       }
       if (!target) continue;
-      await dockerService.setGitRemote(project.projectId, remote.name, gitService.remoteUrl(user, token, target.owner, target.name));
+      await runtime.setGitRemote(project.projectId, remote.name, gitService.remoteUrl(user, token, target.owner, target.name));
       if (remote.name === 'origin' || (project.gitRepository && project.gitRepository.name === target.name)) {
         project.gitRepository = target;
       }
@@ -400,7 +409,7 @@ class WorkspaceService {
       const proxyMode = project ? project.proxyMode : 'none';
 
       // Create Docker container with auth options and Git config
-      const workspace = await dockerService.createWorkspaceContainer(projectId, projectType, {
+      const workspace = await runtime.createWorkspace(projectId, projectType, {
         memoryLimit: options.memoryLimit || '2g',
         cpuCores: options.cpuCores || '2',
         shmSize: options.shmSize || '64m',
@@ -413,7 +422,8 @@ class WorkspaceService {
         forgejo,
         proxyMode: proxyMode,
         proxyIp: project ? project.proxyIp : null,
-        sudoEnabled: project ? project.sudoEnabled : undefined
+        sudoEnabled: project ? project.sudoEnabled : undefined,
+        onStarted: this.resetProxyLogsHook(projectId, proxyMode)
       });
 
       // Update project with workspace URL, Git info, and running status
@@ -548,16 +558,13 @@ class WorkspaceService {
 
   async createClonesSequentially(clones, options) {
     const sourceProjectId = clones[0].clonedFrom;
-    let snapshotImage;
+    let snapshot;
 
-    // Step 1: Commit the source container to a snapshot image and remove the
-    // source's credentials from it. Without a sanitized snapshot no clone is
+    // Step 1: Snapshot of the source workspace without its credentials. Without a sanitized snapshot no clone is
     // created – handing the teacher's tokens to every participant is worse
     // than a failed clone.
     try {
-      const rawImage = await dockerService.commitContainer(sourceProjectId);
-      console.log(`Created snapshot image: ${rawImage} for cloning`);
-      snapshotImage = await dockerService.sanitizeSnapshot(rawImage, { keepAiLogins: !!options.keepAiLogins });
+      snapshot = await runtime.createSnapshot(sourceProjectId, { keepAiLogins: !!options.keepAiLogins });
     } catch (error) {
       console.error(`Failed to create a sanitized snapshot of ${sourceProjectId}:`, error);
       // Mark all clones as error
@@ -593,7 +600,7 @@ class WorkspaceService {
           }
 
           console.log(`Creating clone container: ${clone.projectName} (${clone.projectId})`);
-          const workspace = await dockerService.createCloneContainer(clone.projectId, snapshotImage, {
+          const workspace = await runtime.createClone(clone.projectId, snapshot, {
             memoryLimit: clone.memoryLimit,
             cpuCores: clone.cpuCores,
             shmSize: clone.shmSize,
@@ -602,7 +609,8 @@ class WorkspaceService {
             proxyMode: clone.proxyMode,
             proxyIp: clone.proxyIp,
             forgejo,
-            sudoEnabled: clone.sudoEnabled
+            sudoEnabled: clone.sudoEnabled,
+            onStarted: this.resetProxyLogsHook(clone.projectId, clone.proxyMode)
           });
 
           // Update project status
@@ -618,13 +626,13 @@ class WorkspaceService {
           // shared repository, which every clone could overwrite)
           if (forgejo && project) {
             try {
-              const remotes = await dockerService.listForgejoRemotes(clone.projectId);
+              const remotes = await runtime.listForgejoRemotes(clone.projectId);
               const origin = remotes.find(r => r.name === 'origin') || remotes[0];
               const repoName = (sourceGitRepo && sourceGitRepo.name) || (origin && origin.repo);
               if (repoName) {
                 const repo = await gitService.createRepoForUser(forgejo.user, repoName,
                   `Clone of ${(sourceGitRepo && sourceGitRepo.fullName) || repoName} (${clone.projectName})`);
-                const pushed = await dockerService.pushToOwnRepo(clone.projectId,
+                const pushed = await runtime.pushToOwnRepo(clone.projectId,
                   gitService.remoteUrl(forgejo.user, forgejo.token, repo.owner, repo.name));
                 project.gitRepository = sanitizeGitRepository(repo);
                 console.log(`Clone ${clone.projectName}: own repository ${repo.fullName}` + (pushed ? '' : ' (push failed, see log)'));
@@ -647,9 +655,9 @@ class WorkspaceService {
         }
       }
     } finally {
-      // Step 3: Clean up the snapshot image
-      await dockerService.removeSnapshotImage(snapshotImage);
-      console.log(`Cleaned up snapshot image: ${snapshotImage}`);
+      // Step 3: Clean up the snapshot
+      await runtime.removeSnapshot(snapshot);
+      console.log(`Cleaned up snapshot: ${snapshot}`);
     }
   }
 
@@ -663,7 +671,7 @@ class WorkspaceService {
     project.lastAccessed = new Date();
 
     // Get current status from Docker
-    const dockerStatus = await dockerService.getProjectStatus(projectId);
+    const dockerStatus = await runtime.getWorkspaceStatus(projectId);
     
     // Special handling for creating projects:
     // Only update to running if we have a workspaceUrl (meaning async creation completed)
@@ -727,7 +735,7 @@ class WorkspaceService {
     }
 
     try {
-      const result = await dockerService.startWorkspace(projectId, project.proxyMode || 'none', project.proxyIp);
+      const result = await runtime.startWorkspace(projectId, project.proxyMode || 'none', project.proxyIp);
       project.status = result.status || 'running';
       project.lastAccessed = new Date();
       if (project.forgejoMigrationPending) {
@@ -751,7 +759,7 @@ class WorkspaceService {
   // (its CPU count, its memory rounded up to whole GB); the steps are powers
   // of two plus the maximum itself (e.g. 1, 2, 4, 8, 12 cores).
   async getResourceOptions() {
-    const host = await dockerService.getHostCapabilities();
+    const host = await runtime.getHostCapabilities();
     let maxMemoryGB = Math.max(1, Math.floor(this.limits.memoryPerWorkspaceMB / 1024));
     if (host.memTotal) maxMemoryGB = Math.min(maxMemoryGB, Math.ceil(host.memTotal / 2 ** 30));
     let maxCpuCores = Math.max(1, Math.floor(this.limits.cpuPerWorkspace));
@@ -801,7 +809,6 @@ class WorkspaceService {
       }
       result[key] = value;
     }
-    const { sizeToBytes } = dockerService;
     if (sizeToBytes(result.shmSize) > sizeToBytes(result.memoryLimit)) {
       throw new Error(`Shared memory (${result.shmSize}) cannot be larger than the memory limit (${result.memoryLimit}): it counts toward it`);
     }
@@ -848,7 +855,7 @@ class WorkspaceService {
     }
 
     if (next.shmSize === current.shmSize) {
-      await dockerService.updateContainerResources(projectId, next);
+      await runtime.updateResources(projectId, next);
       Object.assign(project, next);
       await this.saveProjectsToDisk();
       return { success: true, message: 'Resources updated', project: serializeProject(project) };
@@ -870,7 +877,7 @@ class WorkspaceService {
   async runRebuild(project, resources) {
     const { projectId } = project;
     try {
-      const { status } = await dockerService.rebuildWorkspaceContainer(projectId, resources);
+      const { status } = await runtime.rebuildWorkspace(projectId, resources);
       Object.assign(project, resources);
       project.status = status;
       await this.saveProjectsToDisk();
@@ -878,7 +885,7 @@ class WorkspaceService {
     } catch (error) {
       console.error(`Error rebuilding project ${projectId}:`, error);
       project.lastError = { action: 'rebuild', message: error.message, at: new Date().toISOString() };
-      project.status = await dockerService.getProjectStatus(projectId)
+      project.status = await runtime.getWorkspaceStatus(projectId)
         .then(s => s.status)
         .catch(() => 'error');
       return { success: false, message: error.message };
@@ -935,7 +942,7 @@ class WorkspaceService {
     let timer;
     try {
       const result = await Promise.race([
-        dockerService.stopWorkspaceContainer(projectId),
+        runtime.stopWorkspace(projectId),
         new Promise((resolve, reject) => { timer = setTimeout(() => reject(giveUp), this.stopGiveUpMs); })
       ]);
       project.status = result.status || 'stopped';
@@ -945,7 +952,7 @@ class WorkspaceService {
       project.lastError = { action: 'stop', message: error.message, at: new Date().toISOString() };
       // After giving up, Docker may not answer an inspect either; list and
       // detail take the status from Docker again anyway
-      project.status = error === giveUp ? 'error' : await dockerService.getProjectStatus(projectId)
+      project.status = error === giveUp ? 'error' : await runtime.getWorkspaceStatus(projectId)
         .then(s => s.status)
         .catch(() => 'error');
       return { success: false, message: error.message };
@@ -964,9 +971,8 @@ class WorkspaceService {
     this.assertNotRebuilding(projectId);
 
     try {
-      await dockerService.stopWorkspace(projectId);
+      await runtime.removeWorkspace(projectId);
       this.projects.delete(projectId);
-      await dockerService.removeRebuildImages(projectId);
 
       // Save to disk
       await this.saveProjectsToDisk();
@@ -1000,7 +1006,7 @@ class WorkspaceService {
       .sort((a, b) => b.lastAccessed - a.lastAccessed);
 
     // Get all container statuses in a single batch operation (much faster!)
-    const containerStatuses = await dockerService.getAllProjectStatuses();
+    const containerStatuses = await runtime.getAllWorkspaceStatuses();
 
     // Update status for all projects using batch results
     return userProjects.map((p) => {
@@ -1038,7 +1044,7 @@ class WorkspaceService {
     }
 
     try {
-      const dockerStatus = await dockerService.getProjectStatus(projectId);
+      const dockerStatus = await runtime.getWorkspaceStatus(projectId);
       return dockerStatus.diskUsage || { bytes: 0, readable: 'Unknown' };
     } catch (error) {
       console.error(`Error getting disk usage for project ${projectId}:`, error);
@@ -1048,12 +1054,11 @@ class WorkspaceService {
 
   async cleanupWorkspaces() {
     try {
-      await dockerService.cleanupInactiveWorkspaces();
-      
+      console.log('Manual cleanup triggered - removing orphaned project metadata');
       let removedCount = 0;
       // Remove project metadata for cleaned up workspaces
       for (const [projectId, project] of this.projects) {
-        const dockerStatus = await dockerService.getProjectStatus(projectId);
+        const dockerStatus = await runtime.getWorkspaceStatus(projectId);
         if (dockerStatus.status === 'not_found') {
           this.projects.delete(projectId);
           removedCount++;
@@ -1108,14 +1113,14 @@ class WorkspaceService {
       }
 
       console.log(`Loading projects from disk...`);
-      await dockerService.recoverInterruptedRebuilds().catch(error =>
+      await runtime.recoverInterruptedRebuilds().catch(error =>
         console.error('Checking for interrupted rebuilds failed:', error.message));
       
       // Load projects and verify they still exist in Docker
       for (const [projectId, projectData] of Object.entries(projectsData)) {
         try {
           // Check if container still exists
-          const dockerStatus = await dockerService.getProjectStatus(projectId);
+          const dockerStatus = await runtime.getWorkspaceStatus(projectId);
           
           if (dockerStatus.status !== 'not_found') {
             // Restore project data with password hash intact
@@ -1302,7 +1307,7 @@ class WorkspaceService {
     // Update the container first: if that fails, the stored hash must keep
     // matching what code-server actually uses.
     if (removePassword) {
-      await dockerService.updateWorkspacePassword(projectId, null);
+      await runtime.updateWorkspacePassword(projectId, null);
       project.passwordProtected = false;
       project.passwordHash = null;
     } else if (newPassword) {
@@ -1315,7 +1320,7 @@ class WorkspaceService {
       }
 
       const newHash = await bcrypt.hash(newPassword, 10);
-      await dockerService.updateWorkspacePassword(projectId, newPassword);
+      await runtime.updateWorkspacePassword(projectId, newPassword);
       project.passwordProtected = true;
       project.passwordHash = newHash;
     } else {

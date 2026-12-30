@@ -1,4 +1,4 @@
-const Docker = require('dockerode');
+const runtime = require('./runtime');
 
 const SQUID_CONF = '/etc/squid/squid.conf';
 // Whitelist ACLs and access rules; squid.conf includes this file, which lives
@@ -20,7 +20,6 @@ function whitelistError(message, code) {
 
 class WhitelistService {
   constructor() {
-    this.docker = new Docker();
     // First line of a generated whitelist file
     this.WHITELIST_START = '# Whitelist ACLs - CUSTOMIZE THESE';
     // Base domains always included (essential for workspace operation)
@@ -37,42 +36,10 @@ class WhitelistService {
     this._applyQueue = Promise.resolve();
   }
 
-  async _getSquidContainer() {
-    const containers = await this.docker.listContainers();
-    const squidContainerInfo = containers.find(c =>
-      c.Names.some(name => name.includes('squid-proxy'))
-    );
-    if (!squidContainerInfo) {
-      throw new Error('Squid proxy container not found');
-    }
-    return this.docker.getContainer(squidContainerInfo.Id);
-  }
-
   // Runs an argv command in the squid container and returns
   // { stdout, stderr, exitCode }. Never goes through a shell.
-  async _execInSquid(argv) {
-    const container = await this._getSquidContainer();
-    const exec = await container.exec({
-      Cmd: argv,
-      AttachStdout: true,
-      AttachStderr: true
-    });
-    const stream = await exec.start();
-    const { stdout, stderr } = await new Promise((resolve, reject) => {
-      const out = [];
-      const err = [];
-      this.docker.modem.demuxStream(stream,
-        { write: (chunk) => out.push(chunk) },
-        { write: (chunk) => err.push(chunk) }
-      );
-      stream.on('end', () => resolve({
-        stdout: Buffer.concat(out).toString('utf8'),
-        stderr: Buffer.concat(err).toString('utf8')
-      }));
-      stream.on('error', reject);
-    });
-    const { ExitCode } = await exec.inspect();
-    return { stdout, stderr, exitCode: ExitCode };
+  _execInSquid(argv) {
+    return runtime.execInService('squid', argv);
   }
 
   // Like _execInSquid, but throws if the command exits non-zero.

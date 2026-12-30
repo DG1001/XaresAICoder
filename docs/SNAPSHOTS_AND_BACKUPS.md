@@ -26,7 +26,7 @@ files are now done with `./backup.sh` (see [DEPLOYMENT.md](DEPLOYMENT.md#backup-
 workspace snapshots/checkpoints as described below do not exist.
 
 **Current Container Management:**
-- Location: `/server/src/services/docker.js`
+- Location: `/server/src/services/runtime/docker.js`
 - Library: Dockerode 3.3.5
 - Operations: create, start, stop, delete containers
 

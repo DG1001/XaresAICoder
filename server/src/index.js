@@ -129,11 +129,11 @@ app.listen(PORT, '0.0.0.0', async () => {
   try {
     const aliasesService = require('./services/aliasesService');
     const workspaceService = require('./services/workspace');
-    const dockerService = require('./services/docker');
+    const runtime = require('./services/runtime');
     // Deny the API to workspace networks before anything else, then give
     // proxied workspaces fixed IPs and move them to their network
     try {
-      await aliasesService.writeApiAccessConfig(await dockerService.getWorkspaceNetworkRanges());
+      await aliasesService.writeApiAccessConfig(await runtime.getWorkspaceNetworkRanges());
     } catch (err) {
       console.error('Could not write API access rules for workspace networks:', err);
     }
@@ -141,7 +141,7 @@ app.listen(PORT, '0.0.0.0', async () => {
     await workspaceService.migrateWorkspaceNetworks();
     // Client addresses from a reverse proxy in front (login limit per client)
     try {
-      await aliasesService.writeTrustedProxyConfig(await dockerService.getHostGateways());
+      await aliasesService.writeTrustedProxyConfig(await runtime.getHostGateways());
     } catch (err) {
       console.error('Could not write the trusted reverse proxies for nginx:', err);
     }

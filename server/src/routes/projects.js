@@ -1,6 +1,7 @@
 const express = require('express');
 const workspaceService = require('../services/workspace');
-const dockerService = require('../services/docker');
+const runtime = require('../services/runtime');
+const proxyLogs = require('../services/proxyLogs');
 const aliasesService = require('../services/aliasesService');
 const usersService = require('../services/users');
 const access = require('../services/access');
@@ -605,7 +606,7 @@ router.get('/:projectId/squid-logs', requireWorkspacePassword, async (req, res) 
     }
 
     // Get squid logs filtered by IP
-    const logs = await dockerService.getSquidLogsForWorkspace(ipAddress, lines, workspaceService.getProxyIpSince(projectId));
+    const logs = await proxyLogs.getSquidLogsForWorkspace(ipAddress, lines, workspaceService.getProxyIpSince(projectId));
 
     res.json({
       success: true,
@@ -651,11 +652,11 @@ router.get('/:projectId/llm-conversations', requireWorkspacePassword, async (req
     const filters = { model, dateFrom, dateTo };
 
     if (full === 'true' || full === '1') {
-      const conversations = await dockerService.getLLMConversationsForWorkspace(ipAddress, lim, off, filters);
+      const conversations = await proxyLogs.getLLMConversationsForWorkspace(ipAddress, lim, off, filters);
       return res.json({ success: true, projectId, ipAddress, conversations, count: conversations.length });
     }
 
-    const { conversations, total, nextOffset } = await dockerService.getLLMConversationSummaries(ipAddress, lim, off, filters);
+    const { conversations, total, nextOffset } = await proxyLogs.getLLMConversationSummaries(ipAddress, lim, off, filters);
     res.json({
       success: true,
       projectId,
@@ -696,7 +697,7 @@ router.get('/:projectId/llm-conversations/:file', requireWorkspacePassword, asyn
       });
     }
 
-    const conversation = await dockerService.getLLMConversation(ipAddress, file);
+    const conversation = await proxyLogs.getLLMConversation(ipAddress, file);
     if (!conversation) {
       return res.status(404).json({ success: false, message: 'Conversation not found' });
     }
@@ -724,8 +725,8 @@ router.get('/:projectId/recorded-domains', requireWorkspacePassword, async (req,
       });
     }
 
-    const domains = await dockerService.getRecordedDomainsForWorkspace(ipAddress);
-    const categorized = dockerService.categorizeDomainsForDisplay(domains);
+    const domains = await proxyLogs.getRecordedDomainsForWorkspace(ipAddress);
+    const categorized = proxyLogs.categorizeDomainsForDisplay(domains);
 
     res.json({
       success: true,
@@ -759,7 +760,7 @@ router.post('/:projectId/generate-documentation', requireWorkspacePassword, asyn
       });
     }
 
-    const conversations = await dockerService.getLLMConversationsForWorkspace(
+    const conversations = await proxyLogs.getLLMConversationsForWorkspace(
       ipAddress,
       10000  // Get all
     );
@@ -799,7 +800,7 @@ router.delete('/:projectId/llm-conversations', requireWorkspacePassword, async (
       });
     }
 
-    await dockerService.deleteAllLLMConversations(ipAddress);
+    await proxyLogs.deleteAllLLMConversations(ipAddress);
 
     res.json({
       success: true,
@@ -836,7 +837,7 @@ router.delete('/:projectId/llm-conversations/:timestamp', requireWorkspacePasswo
       });
     }
 
-    await dockerService.deleteLLMConversation(ipAddress, timestamp);
+    await proxyLogs.deleteLLMConversation(ipAddress, timestamp);
 
     res.json({
       success: true,
@@ -862,7 +863,7 @@ router.get('/:projectId/ports', requireWorkspacePassword, async (req, res) => {
     const project = workspaceService.projects.get(projectId);
     if (!project) return res.status(404).json({ error: 'Project not found' });
 
-    const ports = await dockerService.getListeningPorts(projectId);
+    const ports = await runtime.getListeningPorts(projectId);
     res.json({ success: true, ports });
   } catch (error) {
     console.error('Get ports error:', error);

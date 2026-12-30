@@ -124,7 +124,8 @@ XaresAICoder/
 **Key Files**:
 - `src/index.js` - Main server setup and middleware
 - `src/routes/projects.js` - Workspace CRUD operations
-- `src/services/docker.js` - Docker container management
+- `src/services/runtime/docker.js` - Docker container management (contract and shared parts: `runtime/base.js`)
+- `src/services/proxyLogs.js` - LLM conversations, recorded domains, squid logs
 - `src/services/workspace.js` - Workspace lifecycle
 
 #### Frontend (frontend/)
