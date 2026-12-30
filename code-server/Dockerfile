@@ -123,8 +123,16 @@ COPY config/settings.json /home/coder/.local/share/code-server/User/settings.jso
 # Configure tmux with mouse support
 COPY config/.tmux.conf /home/coder/.tmux.conf
 
+# Extensions live outside the home directory: /home/coder is a volume in new
+# workspaces, which would otherwise start with a copy (~600 MB) of them each. The
+# symlink keeps the path code-server (and its --install-extension) uses.
+RUN mkdir -p /opt/code-server/extensions && \
+    ln -s /opt/code-server/extensions /home/coder/.local/share/code-server/extensions && \
+    chown -R coder:coder /opt/code-server
+
 # Set proper permissions for coder user
-RUN chown -R coder:coder /workspace /home/coder
+RUN chown -R coder:coder /workspace /home/coder && \
+    chown -h coder:coder /home/coder/.local/share/code-server/extensions
 
 # Switch to coder user before installing extensions
 USER coder
