@@ -196,12 +196,13 @@ df -h
 
 1. **Resource Issues**:
    ```bash
-   # Free up disk space
-   docker system prune -a
+   # Free up disk space. Never "docker system prune": it deletes stopped
+   # containers, and with them stopped workspaces
+   docker image prune -a
+   docker builder prune
    
    # Free up memory
    docker stop $(docker ps -q)
-   docker system prune -f
    ```
 
 2. **Network Issues**:
@@ -302,8 +303,8 @@ docker start workspace-PROJECT_ID
    docker system df
    free -h
    
-   # Clean up unused resources
-   docker system prune -a
+   # Clean up unused images (not "docker system prune": it deletes stopped workspaces)
+   docker image prune -a && docker builder prune
    ```
 
 3. **Network Issues**:
@@ -704,8 +705,8 @@ docker system df
 
 1. **Resource Cleanup**:
    ```bash
-   # Clean unused containers and images
-   docker system prune -a
+   # Clean unused images (not "docker system prune": it deletes stopped workspaces)
+   docker image prune -a && docker builder prune
    
    # Stop unused workspaces
    docker stop $(docker ps -q --filter "name=workspace-")
@@ -947,14 +948,14 @@ grep ENABLE_GIT_SERVER .env
 # 1. Stop all services
 docker compose down -v
 
-# 2. Remove all containers and images
+# 2. Remove all containers and images (WARNING: deletes all stopped workspaces)
 docker system prune -a
 
 # 3. Remove networks
 docker network prune
 
 # 4. Remove volumes (WARNING: This deletes all workspace data)
-docker volume prune
+docker volume prune -a
 
 # 5. Clean repository
 git clean -fd

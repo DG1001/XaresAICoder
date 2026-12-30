@@ -130,9 +130,11 @@ class WorkspaceRuntime {
   stopWorkspace(projectId) { return this.notImplemented('stopWorkspace'); }
 
   // Removes the workspace with its files; no error if it does not exist
+  // (files left without their workspace are removed too)
   removeWorkspace(projectId) { return this.notImplemented('removeWorkspace'); }
 
-  // { status: 'running' | 'stopped' | 'not_found' | 'error', ... }
+  // { status: 'running' | 'stopped' | 'not_found' | 'error', ... };
+  // not_found with filesKept: true if the workspace's files still exist
   getWorkspaceStatus(projectId) { return this.notImplemented('getWorkspaceStatus'); }
 
   // Map projectId -> status, in one request
@@ -162,8 +164,9 @@ class WorkspaceRuntime {
   // Resolves { status }
   rebuildWorkspace(projectId, { memoryLimit, cpuCores, shmSize }) { return this.notImplemented('rebuildWorkspace'); }
 
-  // On server start
-  recoverInterruptedRebuilds() { return this.notImplemented('recoverInterruptedRebuilds'); }
+  // On server start: finishes or undoes snapshots and rebuilds that a restart
+  // interrupted
+  recoverInterrupted() { return this.notImplemented('recoverInterrupted'); }
 
   // { ncpu, memTotal, diskQuota }, null where unknown
   getHostCapabilities() { return this.notImplemented('getHostCapabilities'); }

@@ -565,8 +565,8 @@ BASE_PORT=8080
 #### Image Build Failures
 
 ```bash
-# Clean Docker cache
-docker system prune -a
+# Clean Docker cache (not "docker system prune": it deletes stopped workspaces)
+docker image prune -a && docker builder prune
 
 # Rebuild from scratch
 ./deploy.sh --build-only
@@ -593,7 +593,7 @@ docker network rm conflicting-network
 4. **Complete Reset**:
    ```bash
    docker compose down -v
-   docker system prune -f
+   docker image prune -f
    ./deploy.sh
    ```
 

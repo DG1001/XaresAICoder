@@ -789,8 +789,8 @@ nano .env  # Update security settings
 
 #### 4. Recovery
 ```bash
-# Clean system
-docker system prune -a
+# Clean system (not "docker system prune": it deletes stopped workspaces)
+docker image prune -a && docker builder prune
 
 # Rebuild with security updates
 ./deploy.sh --build-only
