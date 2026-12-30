@@ -261,6 +261,15 @@ volumes:
   /var/run/docker.sock:/var/run/docker.sock:ro
 ```
 
+Every new workspace gets two more volumes, created by the server and deleted with the
+project: `workspace-<id>-files` (`/workspace`) and `workspace-<id>-home` (`/home/coder`),
+both labelled `xares-aicoder.workspace=<id>`. Docker fills them from the image. VS Code
+extensions are in `/opt/code-server/extensions` (symlinked from the home), so they are not
+copied per workspace; like packages installed with `sudo apt`, extensions added later stay
+in the container. **Clones** have no volumes: they share the files of the snapshot image
+and store only what they change. If the container of a workspace is lost, the project stays
+listed as "Not Found" while its volumes exist; deleting the project deletes them.
+
 ## Data Flow
 
 ### Workspace Creation Flow

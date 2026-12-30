@@ -481,6 +481,10 @@ Returns disk usage statistics for a specific workspace container.
 }
 ```
 
+`bytes` is what the workspace adds to the disk: its container's writable layer plus its
+volumes (measured at most every 30 seconds). `totalBytes` includes the image, which
+workspaces share.
+
 ## Project Notes
 
 ### Get Project Notes

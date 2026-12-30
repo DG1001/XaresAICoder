@@ -24,7 +24,7 @@ Die Befunde wurden in drei Pakete gegliedert:
 | 4 – KI-Agenten | Tool-Auswahl prüfen, Updates ohne sudo, Doku | ✅ umgesetzt auf Branch `feat/ai-agents` (4.1–4.3) |
 | 5 – Gruppen-Nutzer | Eingeschränkter Dashboard-Zugang pro Gruppe | ✅ umgesetzt auf Branch `feat/group-users` (5.1–5.3), Smoke-Test grün |
 | 6 – Workspace-Ressourcen | `/dev/shm` je Workspace, Obergrenzen für RAM/CPU aus `.env`, Ressourcen nachträglich ändern | ✅ umgesetzt auf Branch `feat/workspace-resources` (6.1–6.3), Nachtrag 6.4 auf `fix/workspace-readiness` |
-| 7 – Laufzeit-Backends | Schnittstelle zwischen Server und Docker, Volumes, weitere Backends (Kata, Kubernetes) | 🚧 7.1 umgesetzt auf Branch `refactor/runtime-interface` |
+| 7 – Laufzeit-Backends | Schnittstelle zwischen Server und Docker, Volumes, weitere Backends (Kata, Kubernetes) | 🚧 7.1 gemergt (`11c2fc9`), 7.2 umgesetzt auf Branch `feat/workspace-volumes` |
 
 ---
 
@@ -622,6 +622,17 @@ PWA-Update von einer alten auf eine neue SW-Version, Neubau des Code-Server-Imag
   Optional später: Workspace anlegen. Zu klären: Transport (Streamable HTTP über nginx),
   Authentifizierung (eigener Token pro Agent/Workspace statt Admin-Session, vgl. 2.6),
   Begrenzung auf freigegebene Workspaces, Zeit-/Ausgabelimits, Protokollierung.
+- **Nutzerverwaltung und Login per OpenID Connect** (vorgemerkt 2026-12-30): mehr als ein
+  weiterer Login-Weg, vorher zu klären:
+  - Rollen: Wer darf anlegen, klonen, löschen, Whitelist und Ressourcen ändern? Heute gibt
+    es nur Admin (ein gemeinsames Passwort) und Gruppen-Nutzer (Paket 5).
+  - Sichtbarkeit: Besitzer je Workspace (heute gehören alle dem Nutzer `default`), privat /
+    Gruppe / alle; wer sieht LLM-Gespräche und Proxy-Logs (Datenschutz)?
+  - Zuordnung: Gruppen und Rollen aus dem Identity Provider oder lokal gepflegt? Was
+    passiert mit Workspaces ausgeschiedener Nutzer?
+  - Reichweite: nur das Dashboard oder auch Workspace-Subdomains, Aliase, Forgejo und die
+    Workshop-Seite? Limits je Nutzer (`MAX_WORKSPACES_PER_USER` zählt heute alle
+    zusammen), Notfall-Login für den Admin.
 - **KI-Agenten überprüfen** (vorgemerkt 2026-10-19, umgesetzt in Paket 4): Die neun vorinstallierten Tools
   (Continue, Cline, Aider, OpenCode, Claude Code, Qwen Code, Codex CLI, Crush, Pi)
   durchgehen: Sind alle noch relevant und gepflegt? Gibt es inzwischen weitere
@@ -2372,6 +2383,18 @@ dauerte damit 35 s.
 
 ---
 
+## Temporärer Hetzner-Server (2026-11-23, nachgetragen)
+
+`hetzner-session.sh init|up|status|ssh|down` mietet einen Cloud-Server (günstigster
+x86-Typ ab 32 GB RAM oder `SERVER_TYPE`), installiert XaresAICoder mit Caddy
+(Wildcard-HTTPS) unter einem DuckDNS-Namen und löscht den Server wieder, auf Wunsch nach
+`backup.sh --workspaces`. Zertifikate werden bei `down` gesichert und bei `up`
+zurückgespielt (Limits von Let's Encrypt). Beschreibung in `DEPLOYMENT.md`. Getestet nur
+gegen eine nachgebaute API: Installation per SSH, Caddy/DuckDNS und das Backup über SSH
+sind ungeprüft. Gemergt als `72027a9`.
+
+---
+
 ## Paket 7 – Laufzeit-Backends (ab 2026-12-30)
 
 Anlass: Ein Bekannter möchte XaresAICoder auf seiner Kubernetes-Infrastruktur (k3s)
@@ -2413,3 +2436,62 @@ Proxys); `whitelist.js` und `aliasesService.js` sprachen selbst mit Docker.
 - Live, was der Smoke-Test nicht abdeckt: Ports, Alias (sofort erreichbar, nach Löschen 404),
   Klon (Datei da, `~/.netrc` nicht, Passwort aktiv), Passwort setzen (laufend) und entfernen
   (gestoppt), squid-Logs (ohne Passwort 401), Whitelist lesen, anwenden, ungültige ablehnen.
+
+### 7.2 Workspace-Dateien auf Volumes
+
+**Problem**: Alle Dateien eines Workspaces lagen in der Schreibschicht seines Containers.
+Ging der Container verloren (z. B. `docker system prune` bei gestoppten Workspaces), waren
+sie weg. Auf Kubernetes wäre das bei jedem Neustart eines Pods der Fall.
+
+**Änderung**:
+- Neue Workspaces haben zwei Volumes, `workspace-<id>-files` (`/workspace`) und
+  `workspace-<id>-home` (`/home/coder`), Label `xares-aicoder.workspace=<id>`. Docker füllt
+  sie beim Anlegen aus dem Image. Bestehende Workspaces bleiben, wie sie sind; ob ein
+  Workspace Volumes hat, liest der Server am Container ab.
+- Image: Die Erweiterungen liegen in `/opt/code-server/extensions`, im Home ist ein Symlink.
+  Sonst würde jedes Home-Volume mit rund 600 MB Kopie beginnen (jetzt etwa 2 MB).
+- Neuaufbau: Der neue Container hängt dieselben Volumes ein, mit `NoCopy`, sonst füllt Docker
+  ein geleertes `/workspace` wieder aus dem Image.
+- Klonen: `docker commit` lässt Volumes aus. Der Hilfscontainer, der die Zugangsdaten
+  entfernt, kopiert vorher die Dateien der Volumes ins Image. Die Vorlage ist dabei pausiert;
+  mehrere Snapshots derselben Vorlage teilen sich die Pause. Bei Vorlagen mit Volumes
+  stehen deren Zugangsdaten damit in keiner Schicht des Images mehr.
+- Serverstart: `recoverInterrupted()` räumt auch einen abgebrochenen Snapshot auf
+  (Hilfscontainer löschen, Vorlage weiterlaufen lassen).
+- Löschen entfernt die Volumes, auch wenn der Container schon fehlt. Fehlt der Container,
+  bleibt das Projekt als „Not Found“ in der Liste, solange es Volumes gibt; bisher
+  verschwand es beim nächsten Serverstart, die Volumes wären verwaist.
+- Speicheranzeige: Schreibschicht plus Volumes, höchstens alle 30 s gemessen.
+  `WORKSPACE_DISK_LIMIT` gilt auch je Volume. Entfallen: `getAllWorkspaceContainerSizes`
+  (ohne Verwendung).
+- Doku: Mehrere Anleitungen rieten zu `docker system prune`, um Platz zu schaffen. Das löscht
+  gestoppte Workspaces; ersetzt durch `docker image prune` und `docker builder prune`.
+
+**Entscheidungen** (mit dir abgestimmt):
+- Klone bekommen keine Volumes: Sie teilen sich die Dateien des Snapshots, mit Volumes hätte
+  jeder Klon eine volle Kopie. Umstellen: `volumes: true` in `createClone`.
+- Das Speicherlimit gilt je Volume und für den Container, in Summe also bis zum Dreifachen.
+- Selbst installierte Erweiterungen bleiben im Container: Stopp, Neuaufbau und Klonen
+  überstehen sie, einen späteren Austausch des Images nicht.
+
+**Falle**: `docker commit` übernimmt Labels des Containers ins Image, und Klone erben sie. Der
+Hilfscontainer wird deshalb am Namen (`snapshot-helper-…`) erkannt, nicht an einem Label;
+sonst hätte das Aufräumen beim Serverstart Klone gelöscht.
+
+**Tests**:
+- Laufzeit-Klasse gegen das lokale Docker mit Test-Workspaces, 33 Prüfungen: Anlegen,
+  Passwort (laufend, gestoppt), Neuaufbau samt Rücksprung und geleertem `/workspace`, Klonen
+  (laufend, gestoppt, gleichzeitig, Vorlage ohne Volumes), Löschen ohne Container.
+- Smoke-Test um Volumes und Klonen erweitert (78 Prüfungen), lokal grün.
+- Live: VS Code im Browser lädt die Erweiterungen über den Symlink (Cline, Claude Code,
+  GitLens sichtbar), weitere lassen sich installieren; `backup.sh --workspaces` und
+  `--restore-workspace` ohne Änderung, laufend und gestoppt; Neustart des Servers mitten im
+  Klonen; verlorener Container.
+- Nicht getestet: das Limit auf Volumes. Es braucht XFS mit Projekt-Quotas; auf diesem Host
+  lehnt Docker die Option ab, und der Server setzt sie deshalb nicht.
+
+**Upgrade**: code-server-Image neu bauen (`./deploy.sh --rebuild`). Mit einem älteren Image
+funktionieren die Volumes auch, jedes Home enthält dann aber eine Kopie der Erweiterungen.
+
+**Offen**: Einen Workspace mit neuem Image oder nach Verlust des Containers aus seinen Volumes
+wiederherstellen; bestehende Workspaces auf Volumes umziehen.

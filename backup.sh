@@ -2,7 +2,7 @@
 
 # XaresAICoder Backup Script
 # Backs up the platform data (.env, proxy CA, volumes) and on request the
-# files of the workspaces, which live in their containers (no volumes).
+# files of the workspaces (on their volumes or in their containers).
 # Restores the platform data or the files of single workspaces.
 
 set -e

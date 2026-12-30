@@ -369,8 +369,10 @@ Backups contain secrets (`.env`, the CA key, AI tool logins with `--workspaces`)
 directory is created with mode 700; copy it off the host to an equally protected place.
 `backups/` is in `.gitignore`.
 
-**Workspaces** have no volumes; their files live in the container. With
-`--workspaces`, `/workspace` and `/home/coder` of every workspace (also stopped ones)
+**Workspaces** keep `/workspace` and `/home/coder` on two Docker volumes
+(`workspace-<id>-files`, `workspace-<id>-home`); clones and workspaces created before
+these volumes existed keep them in the container. The volumes are not part of a plain
+backup. With `--workspaces`, `/workspace` and `/home/coder` of every workspace (also stopped ones)
 are saved, without caches (`~/.cache`, `~/.npm`, cached extension packages), VS Code
 extensions and the OpenCode binary (both come with the image), and without the
 workspace's code-server login. Packages installed system-wide (`sudo apt install`) are
@@ -686,6 +688,6 @@ git pull
 
 # Complete reset
 docker compose down
-docker system prune -f
+docker image prune -f   # not "docker system prune": it deletes stopped workspaces
 ./deploy.sh
 ```

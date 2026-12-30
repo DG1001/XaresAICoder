@@ -31,8 +31,8 @@ workspace snapshots/checkpoints as described below do not exist.
 - Operations: create, start, stop, delete containers
 
 **Storage Model:**
-- Workspace data stored in `/workspace` directory inside containers
-- Using container writable layer (no named volumes currently)
+- `/workspace` and `/home/coder` on the volumes `workspace-<id>-files` and `workspace-<id>-home`
+- Clones and older workspaces: container writable layer (no volumes)
 - Project metadata in `/app/workspaces/projects.json` on server container
 
 **Container Configuration:**

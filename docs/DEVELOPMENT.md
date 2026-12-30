@@ -716,7 +716,7 @@ XaresAICoder follows [Semantic Versioning](https://semver.org/):
    # Test all major workflows
    ./test-full-workflow.sh
    
-   # Test on clean system
+   # Test on clean system (deletes all stopped containers, also workspaces)
    docker system prune -a
    ./deploy.sh
    ```
