@@ -93,7 +93,7 @@ This enables real-time features like hot reload for React/Vue development server
 
 ## URL Generation and Environment Variables
 
-**Files**: `.env`, `server/src/services/docker.js`
+**Files**: `.env`, `server/src/services/runtime/base.js`
 
 ### Configuration Variables
 
@@ -106,7 +106,7 @@ This enables real-time features like hot reload for React/Vue development server
 
 ### URL Generation Logic
 
-**Code reference**: `server/src/services/docker.js:11-13`, `server/src/services/docker.js:34-35`
+**Code reference**: `workspaceUrl()` and `workspaceProcess()` in `server/src/services/runtime/base.js`
 
 ```javascript
 // Configuration
@@ -133,7 +133,7 @@ VSCODE_PROXY_URI: `${this.protocol}://${projectId}-{{port}}.${this.baseDomain}${
 
 ## Docker Networking
 
-**Files**: `docker-compose.yml`, `server/src/services/docker.js`
+**Files**: `docker-compose.yml`, `server/src/services/runtime/docker.js`
 
 ### Network Configuration
 
@@ -169,7 +169,7 @@ This allows nginx to proxy requests to containers by name, e.g., `http://workspa
 
 ### Exposed Ports
 
-**Code reference**: `server/src/services/docker.js:102-111`
+**Code reference**: `buildContainerSpec()` in `server/src/services/runtime/docker.js`
 
 Each workspace container exposes these ports:
 
@@ -515,7 +515,7 @@ const API_BASE = 'http://localhost:3000/api';  // Won't work from browser
 
 ## Git Server Integration
 
-**Files**: `server/src/services/docker.js:54-66`, `code-server/setup-scripts/workspace-init.sh:265-456`
+**Files**: `workspaceProcess()` in `server/src/services/runtime/base.js`, `code-server/setup-scripts/workspace-init.sh:265-456`
 
 When `ENABLE_GIT_SERVER=true` in `.env`, XaresAICoder includes an integrated Forgejo Git server.
 

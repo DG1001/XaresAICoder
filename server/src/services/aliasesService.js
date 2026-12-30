@@ -2,7 +2,7 @@ const fs = require('fs').promises;
 const path = require('path');
 const crypto = require('crypto');
 const net = require('net');
-const Docker = require('dockerode');
+const runtime = require('./runtime');
 
 const ALIAS_REGEX = /^[a-z][a-z0-9-]{1,30}[a-z0-9]$/;
 const RESERVED_SUBDOMAINS = new Set([
@@ -13,7 +13,6 @@ const RESERVED_SUBDOMAINS = new Set([
 const RESERVED_PORTS = new Set([8082]); // code-server itself
 const DYNAMIC_DIR = process.env.NGINX_DYNAMIC_DIR || '/app/nginx-dynamic';
 const NGINX_VIEW_DIR = process.env.NGINX_VIEW_DIR || '/etc/nginx/dynamic';
-const NGINX_CONTAINER_NAME = process.env.NGINX_CONTAINER_NAME || 'xaresaicoder-nginx';
 const BASE_DOMAIN = process.env.BASE_DOMAIN || 'localhost';
 
 const isCidr = value => {
@@ -26,7 +25,6 @@ const label = name => String(name).replace(/[^\w.-]/g, '');
 
 class AliasesService {
   constructor() {
-    this.docker = new Docker();
     this.configPath = path.join(DYNAMIC_DIR, 'aliases.conf');
     this.authDir = path.join(DYNAMIC_DIR, 'auth');
   }
@@ -430,31 +428,18 @@ ${authBasic}
   // --- nginx reload ---
 
   async reloadNginx() {
-    let container;
     try {
-      container = this.docker.getContainer(NGINX_CONTAINER_NAME);
-      await container.inspect();
-    } catch (err) {
-      // Container lookup by literal name failed — fall back to scanning by image/label.
-      try {
-        const all = await this.docker.listContainers();
-        const match = all.find(c =>
-          (c.Names || []).some(n => n.includes('nginx')) ||
-          (c.Image || '').includes('nginx')
-        );
-        if (!match) {
-          console.warn('reloadNginx: no nginx container found, skipping reload');
-          return;
-        }
-        container = this.docker.getContainer(match.Id);
-      } catch (innerErr) {
-        console.error('reloadNginx: container lookup failed:', innerErr);
+      if (!(await runtime.hasService('nginx'))) {
+        console.warn('reloadNginx: no nginx container found, skipping reload');
         return;
       }
+    } catch (error) {
+      console.error('reloadNginx: container lookup failed:', error);
+      return;
     }
 
     // 1) Validate config first.
-    const testOutput = await this.execInContainer(container, ['nginx', '-t']);
+    const testOutput = await runtime.execInService('nginx', ['nginx', '-t']);
     if (testOutput.exitCode !== 0) {
       console.error('nginx -t failed:', testOutput.stderr || testOutput.stdout);
       // Roll back to last-known-good
@@ -473,8 +458,8 @@ ${authBasic}
     // 2) Reload. `nginx -s reload` returns once the signal is sent; until the
     // master has started workers with the new config, the old ones answer (a
     // new alias then hits the catch-all 404). Wait for the new generation.
-    const workersBefore = await this.nginxWorkerPids(container);
-    const reloadOutput = await this.execInContainer(container, ['nginx', '-s', 'reload']);
+    const workersBefore = await this.nginxWorkerPids();
+    const reloadOutput = await runtime.execInService('nginx', ['nginx', '-s', 'reload']);
     if (reloadOutput.exitCode !== 0) {
       console.error('nginx -s reload failed:', reloadOutput.stderr || reloadOutput.stdout);
       const e = new Error('nginx reload failed: ' + (reloadOutput.stderr || reloadOutput.stdout));
@@ -482,7 +467,7 @@ ${authBasic}
       throw e;
     }
     for (let waited = 0; waited < 3000; waited += 50) {
-      const workers = await this.nginxWorkerPids(container);
+      const workers = await this.nginxWorkerPids();
       if (workers.some(pid => !workersBefore.includes(pid))) return;
       await new Promise(resolve => setTimeout(resolve, 50));
     }
@@ -490,43 +475,11 @@ ${authBasic}
   }
 
   // PIDs of nginx worker processes (from /proc, the image has no procps)
-  async nginxWorkerPids(container) {
-    const out = await this.execInContainer(container, ['sh', '-c',
+  async nginxWorkerPids() {
+    const out = await runtime.execInService('nginx', ['sh', '-c',
       'for p in /proc/[0-9]*; do case "$(tr -d "\\000" < "$p/cmdline" 2>/dev/null)" in ' +
       '"nginx: worker process"*) echo "${p#/proc/}" ;; esac; done']);
     return (out.stdout || '').split(/\s+/).filter(Boolean);
-  }
-
-  execInContainer(container, cmd) {
-    return new Promise(async (resolve, reject) => {
-      try {
-        const exec = await container.exec({
-          Cmd: cmd,
-          AttachStdout: true,
-          AttachStderr: true
-        });
-        const stream = await exec.start({});
-
-        const stdoutChunks = [];
-        const stderrChunks = [];
-        this.docker.modem.demuxStream(stream,
-          { write: (c) => stdoutChunks.push(c) },
-          { write: (c) => stderrChunks.push(c) }
-        );
-
-        stream.on('end', async () => {
-          const info = await exec.inspect().catch(() => ({ ExitCode: 0 }));
-          resolve({
-            exitCode: typeof info.ExitCode === 'number' ? info.ExitCode : 0,
-            stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-            stderr: Buffer.concat(stderrChunks).toString('utf8')
-          });
-        });
-        stream.on('error', reject);
-      } catch (err) {
-        reject(err);
-      }
-    });
   }
 }
 

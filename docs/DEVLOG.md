@@ -24,6 +24,7 @@ Die Befunde wurden in drei Pakete gegliedert:
 | 4 – KI-Agenten | Tool-Auswahl prüfen, Updates ohne sudo, Doku | ✅ umgesetzt auf Branch `feat/ai-agents` (4.1–4.3) |
 | 5 – Gruppen-Nutzer | Eingeschränkter Dashboard-Zugang pro Gruppe | ✅ umgesetzt auf Branch `feat/group-users` (5.1–5.3), Smoke-Test grün |
 | 6 – Workspace-Ressourcen | `/dev/shm` je Workspace, Obergrenzen für RAM/CPU aus `.env`, Ressourcen nachträglich ändern | ✅ umgesetzt auf Branch `feat/workspace-resources` (6.1–6.3), Nachtrag 6.4 auf `fix/workspace-readiness` |
+| 7 – Laufzeit-Backends | Schnittstelle zwischen Server und Docker, Volumes, weitere Backends (Kata, Kubernetes) | 🚧 7.1 umgesetzt auf Branch `refactor/runtime-interface` |
 
 ---
 
@@ -2368,3 +2369,47 @@ dauerte damit 35 s.
   das überhaupt gewollt ist: Sie würde entfernte Erweiterungen bei jedem Start wieder
   installieren und ohne Internet (Intranet-Installation) den Start pro Erweiterung bis zu
   60 s aufhalten.
+
+---
+
+## Paket 7 – Laufzeit-Backends (ab 2026-12-30)
+
+Anlass: Ein Bekannter möchte XaresAICoder auf seiner Kubernetes-Infrastruktur (k3s)
+betreiben. Docker auf einem Server reicht für die eigenen Zwecke und bleibt Standard; beides
+soll nebeneinander gehen. Geplante Reihenfolge: Schnittstelle (7.1), Dateien der Workspaces
+auf Volumes, Test mit Kata Containers (echte Mini-VM je Workspace), dann ein Prototyp für k3s.
+
+### 7.1 Schnittstelle `services/runtime`
+
+**Problem**: `docker.js` (2633 Zeilen) mischte Docker-Aufrufe mit allem, was ein anderes
+Backend genauso braucht (Umgebung, Einrichtung, Bereinigung beim Klonen, Auswertung der
+Proxys); `whitelist.js` und `aliasesService.js` sprachen selbst mit Docker.
+
+**Änderung** (ohne Verhaltensänderung, Code wortgleich verschoben):
+- `runtime/base.js`: Klasse `WorkspaceRuntime` mit den 26 Methoden, die ein Backend
+  liefern muss (nicht implementiert = Fehler mit Methodennamen), und dem Backend-neutralen
+  Teil: `workspaceProcess()` (Umgebung und Startbefehl), `projectInitCommands()`,
+  `passwordFiles()`, `parseListeningPorts()`, Git-Helfer, `CLONE_CLEANUP_SCRIPT`.
+- `runtime/docker.js`: nur noch Docker. `runtime/index.js`: Auswahl über `WORKSPACE_RUNTIME`
+  (nur `docker`; die Variable kommt in `docker-compose.yml`, wenn es ein zweites gibt).
+- `proxyLogs.js`: LLM-Gespräche, aufgezeichnete Domains, squid-Logs. Zugriff auf nginx, squid
+  und mitmproxy läuft überall über `runtime.execInService(dienst, argv)`.
+- Neutrale Namen: `createWorkspace`, `createClone`, `stopWorkspace` (anhalten) und
+  `removeWorkspace` (löschen, hieß bisher `stopWorkspace`), `createSnapshot`/`removeSnapshot`
+  statt commit + sanitize, `rebuildWorkspace`, `updateResources`.
+- Das Leeren der Proxy-Logs beim Anlegen reicht `workspace.js` als `onStarted` hinein; es
+  läuft an derselben Stelle wie vorher (nach dem Start, vor der Einrichtung).
+- Entfallen: eine doppelte, nie wirksame `streamToString`, `findAvailablePort` (Zahl ohne
+  Verwendung), die leere `cleanupInactiveWorkspaces`.
+
+**Kleine Unterschiede**: Löschen von Aufzeichnungen wartet jetzt auf das Ende des Befehls;
+`execInService` fragt den Exit-Code kurz nach, falls Docker ihn noch nicht kennt.
+
+**Tests**:
+- Alter und neuer Code gegen ein nachgebautes dockerode: 70 Szenarien (Anlegen in allen
+  Proxy-Modi, Klonen, Neuaufbau samt Rücksprung, Passwort, Netze, Logs, fehlende Dienste) in
+  3 Konfigurationen, alle Docker-Aufrufe und Rückgaben identisch; Gegenprobe erkannt.
+- Smoke-Test lokal: alle 67 Prüfungen grün.
+- Live, was der Smoke-Test nicht abdeckt: Ports, Alias (sofort erreichbar, nach Löschen 404),
+  Klon (Datei da, `~/.netrc` nicht, Passwort aktiv), Passwort setzen (laufend) und entfernen
+  (gestoppt), squid-Logs (ohne Passwort 401), Whitelist lesen, anwenden, ungültige ablehnen.

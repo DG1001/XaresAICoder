@@ -1,210 +1,12 @@
 const Docker = require('dockerode');
-const { v4: uuidv4 } = require('uuid');
+const { WorkspaceRuntime, PLATFORM_ENV_KEYS, CODEX_SANDBOX_DEFAULT_SCRIPT, CLONE_CLEANUP_SCRIPT, MiB, GiB, sizeToBytes } = require('./base');
 
-// Header names whose values are credentials. Captures written before the
-// mitmproxy addon redacted them still contain raw keys, so they are also
-// redacted when read.
-// 'token(?!s)' keeps rate-limit headers such as anthropic-ratelimit-tokens-remaining.
-const SENSITIVE_HEADER_RE = /^(authorization|proxy-authorization|cookie|set-cookie)$|api[-_]?key|token(?!s)|secret|session/i;
-const SENSITIVE_QUERY_PARAMS = new Set(['key', 'api_key', 'apikey', 'access_token', 'token']);
-
-function redactHeaders(headers) {
-  if (!headers || typeof headers !== 'object') return headers;
-  const out = {};
-  for (const [name, value] of Object.entries(headers)) {
-    out[name] = SENSITIVE_HEADER_RE.test(name) ? '[REDACTED]' : value;
-  }
-  return out;
-}
-
-function redactUrl(url) {
-  if (typeof url !== 'string' || !url.includes('?')) return url;
-  try {
-    const parsed = new URL(url);
-    let changed = false;
-    for (const name of [...parsed.searchParams.keys()]) {
-      if (SENSITIVE_QUERY_PARAMS.has(name.toLowerCase())) {
-        parsed.searchParams.set(name, 'REDACTED');
-        changed = true;
-      }
-    }
-    return changed ? parsed.toString() : url;
-  } catch {
-    return url;
-  }
-}
-
-function redactConversation(conv) {
-  if (!conv || typeof conv !== 'object') return conv;
-  conv.headers = redactHeaders(conv.headers);
-  conv.url = redactUrl(conv.url);
-  if (conv.response && typeof conv.response === 'object') {
-    conv.response.headers = redactHeaders(conv.response.headers);
-  }
-  return conv;
-}
-
-// Agent tools resend the whole history with every request, so a single
-// capture can be several MB (raw body and parsed messages both stored). The
-// list view therefore gets a small summary per capture; the full capture is
-// fetched one at a time (getLLMConversation).
-function conversationText(content) {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return content
-      .map(part => (typeof part === 'string' ? part : (part && typeof part.text === 'string' ? part.text : '')))
-      .filter(Boolean)
-      .join(' ');
-  }
-  return '';
-}
-
-function excerpt(text, max = 240) {
-  const flat = String(text || '').replace(/\s+/g, ' ').trim();
-  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
-}
-
-function numberOrNull(...values) {
-  for (const v of values) if (typeof v === 'number' && Number.isFinite(v)) return v;
-  return null;
-}
-
-function summarizeConversation(conv, file, size) {
-  const req = (conv && conv.parsed_request) || {};
-  const res = (conv && conv.parsed_response) || {};
-  const messages = Array.isArray(req.messages) ? req.messages : [];
-  // Agents feed screenshots back as user messages without text: take the
-  // last user message that has text
-  const userMessages = messages.filter(m => m && m.role === 'user');
-  const userTexts = userMessages.map(m => conversationText(m.content)).filter(t => t.trim());
-  const userHasImage = userMessages.some(m => Array.isArray(m.content)
-    && m.content.some(p => p && /image/.test(p.type || '')));
-  const u = res.usage || {};
-  const input = numberOrNull(u.prompt_tokens, u.input_tokens);
-  const output = numberOrNull(u.completion_tokens, u.output_tokens);
-  const cached = numberOrNull(u.prompt_cache_hit_tokens, u.prompt_tokens_details && u.prompt_tokens_details.cached_tokens, u.cache_read_input_tokens);
-  let answer = '';
-  if (Array.isArray(res.choices) && res.choices[0]) {
-    const c = res.choices[0];
-    answer = conversationText((c.message && c.message.content) || c.text);
-  } else if (Array.isArray(res.content)) {
-    answer = conversationText(res.content);
-  }
-  const summary = {
-    _file: file,
-    timestamp: conv.timestamp,
-    method: conv.method,
-    url: redactUrl(conv.url),
-    model: req.model || res.model || null,
-    status: numberOrNull(conv.response && conv.response.status_code),
-    messageCount: messages.length,
-    usage: input !== null || output !== null ? { input, output, cached } : null,
-    size,
-    lastUserMessage: userTexts.length ? excerpt(userTexts[userTexts.length - 1]) : (userHasImage ? '[image]' : ''),
-    response: excerpt(answer)
-  };
-  if (Array.isArray(conv.websocket_messages)) {
-    summary.websocketMessages = conv.websocket_messages.length;
-    summary.inProgress = !!conv.in_progress;
-  }
-  return summary;
-}
-
-// Every environment variable buildContainerSpec() may set. A clone container
-// inherits the snapshot's environment from its image, so any of these that
-// the clone does not set itself is overridden with an empty value (e.g. the
-// source's GIT_ACCESS_TOKEN or PASSWORD).
-const MiB = 1024 * 1024;
-const GiB = 1024 * MiB;
-
-// '64m' / '2g' -> bytes, null for anything else
-function sizeToBytes(value) {
-  const m = /^([1-9][0-9]{0,5})([mg])$/.exec(String(value || ''));
-  return m ? Number(m[1]) * (m[2] === 'g' ? GiB : MiB) : null;
-}
-
-const PLATFORM_ENV_KEYS = [
-  'PROJECT_TYPE', 'PROJECT_ID', 'VSCODE_PROXY_URI', 'PROXY_DOMAIN',
-  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
-  'NODE_EXTRA_CA_CERTS', 'PASSWORD',
-  'GIT_SERVER_ENABLED', 'GIT_SERVER_URL', 'GIT_ADMIN_USER', 'GIT_ADMIN_PASSWORD', 'GIT_SERVER_EXTERNAL_URL',
-  'FORGEJO_USER', 'FORGEJO_TOKEN',
-  'GIT_REPO_NAME', 'GIT_REMOTE_URL', 'GIT_WEB_URL',
-  'GIT_CLONE_URL', 'GIT_USERNAME', 'GIT_ACCESS_TOKEN',
-  'NVIDIA_VISIBLE_DEVICES', 'NVIDIA_DRIVER_CAPABILITIES'
-];
-
-// Prepends sandbox_mode = "danger-full-access" to ~/.codex/config.toml unless a
-// sandbox_mode is already configured. Under Docker's default seccomp profile
-// Codex's own sandbox (bubblewrap) cannot create user namespaces; the
-// workspace container is the sandbox. Prepended because TOML top-level keys
-// must precede any [table].
-const CODEX_SANDBOX_DEFAULT_SCRIPT = `
-f="$HOME/.codex/config.toml"
-mkdir -p "$HOME/.codex"
-if ! grep -qs '^[[:space:]]*sandbox_mode[[:space:]]*=' "$f"; then
-  {
-    echo '# Set by XaresAICoder: this workspace container is the sandbox. Codex'"'"'s own'
-    echo '# sandbox (bubblewrap) needs user namespaces, which the container blocks.'
-    echo 'sandbox_mode = "danger-full-access"'
-    if [ -f "$f" ]; then cat "$f"; fi
-  } > "$f.tmp" && mv "$f.tmp" "$f"
-fi
-`;
-
-// Runs (as root, without network) in a throwaway container created from a
-// clone snapshot. Removes the source workspace's credentials and histories so
-// they are not handed to every clone. AI tool logins and transcripts are only
-// removed when KEEP_AI_LOGINS != 1 (the teacher can opt in to distributing a
-// workshop key). Paths were collected from real workspaces of this platform.
-const CLONE_CLEANUP_SCRIPT = `
-H=/home/coder
-# Platform and git credentials, shell histories (always)
-rm -rf "$H/.code-server-auth" "$H/.git-credentials" "$H/.netrc" "$H/.pypirc" \\
-  "$H/.bash_history" "$H/.zsh_history" "$H/.python_history" "$H/.node_repl_history" \\
-  "$H/.lesshst" "$H/.local/state/lesshst" "$H/.local/share/fish/fish_history" \\
-  "$H/.config/gh/hosts.yml" "$H/.local/state/gh"
-if [ -d "$H/.ssh" ]; then find "$H/.ssh" -mindepth 1 ! -name known_hosts -exec rm -rf {} +; fi
-if [ -f "$H/.npmrc" ]; then sed -i '/_authToken/d; /_auth *=/d; /_password *=/d' "$H/.npmrc"; fi
-if [ -f "$H/.config/code-server/config.yaml" ]; then
-  sed -i '/^password:/d; /^hashed-password:/d; s/^auth: password/auth: none/' "$H/.config/code-server/config.yaml"
-fi
-# Credentials embedded in git remote URLs (https://user:token@host/...)
-find /workspace "$H" -maxdepth 4 -path '*/.git/config' -type f 2>/dev/null | while read -r f; do
-  sed -i -E 's#(url = [A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]]+@#\\1#' "$f"
-done
-if [ "\${KEEP_AI_LOGINS:-0}" != 1 ]; then
-  # Claude Code
-  rm -rf "$H/.claude/.credentials.json" "$H/.claude.json" "$H/.claude/backups" "$H/.claude/projects" \\
-    "$H/.claude/history.jsonl" "$H/.claude/file-history" "$H/.claude/paste-cache" "$H/.claude/shell-snapshots" \\
-    "$H/.claude/session-env" "$H/.claude/sessions" "$H/.claude/todos" "$H/.claude/tasks" "$H/.claude/plans" \\
-    "$H/.claude/mcp-needs-auth-cache.json"
-  # OpenAI Codex
-  rm -rf "$H/.codex/auth.json" "$H/.codex/sessions" "$H/.codex/history.jsonl" "$H/.codex/memories" \\
-    "$H/.codex/log" "$H/.codex"/state_*.sqlite*
-  # OpenCode
-  rm -rf "$H/.local/share/opencode/auth.json" "$H/.local/share/opencode/storage" "$H/.local/share/opencode/log" \\
-    "$H/.local/share/opencode/snapshot" "$H/.local/share/opencode"/opencode.db*
-  # Kilo Code (OpenCode-based backend of the extension)
-  rm -rf "$H/.local/share/kilo/auth.json" "$H/.local/share/kilo/storage" "$H/.local/share/kilo/log" \\
-    "$H/.local/share/kilo"/*.db*
-  # GitHub Copilot CLI (config with login, sessions, history)
-  rm -rf "$H/.copilot"
-  # Crush, Pi, Cline; Qwen Code (no longer installed, older snapshots)
-  rm -rf "$H/.qwen/oauth_creds.json" "$H/.qwen/projects" "$H/.qwen/tmp" \\
-    "$H/.local/share/crush/crush.json" "$H/.local/share/crush/hyper.json" "$H/.config/crush/crush.json" \\
-    "$H/.pi/agent/auth.json" "$H/.pi/agent/sessions" \\
-    "$H/.cline/data/secrets.json" "$H/.cline/data/tasks"
-  # Continue and Aider (no longer installed, older snapshots).
-  # Continue: legacy JSON config and .env; strip API keys from config.yaml
-  rm -rf "$H/.continue/config.json" "$H/.continue/.env" "$H/.continue/dev_data"
-  if [ -f "$H/.continue/config.yaml" ]; then sed -i -E '/^[[:space:]]*-?[[:space:]]*apiKey:/d' "$H/.continue/config.yaml"; fi
-  # Aider (reads keys from ~/.env and ~/.aider.conf.yml; histories live in the repo)
-  rm -rf "$H/.env" "$H/.aider.conf.yml" /workspace/.aider.chat.history.md /workspace/.aider.input.history \\
-    /workspace/.aider.tags.cache.v*
-fi
-echo cleanup-done
-`;
+// Platform services that execInService() can reach
+const SERVICES = {
+  nginx: { label: 'nginx', name: process.env.NGINX_CONTAINER_NAME || 'xaresaicoder-nginx' },
+  squid: { label: 'Squid proxy', match: 'squid-proxy' },
+  mitmproxy: { label: 'mitmproxy', match: 'mitmproxy-logger' }
+};
 
 // IPv4 address <-> number. Arithmetic instead of bit operators, which work on
 // signed 32-bit integers.
@@ -222,36 +24,23 @@ function parseIpv4Cidr(cidr) {
   return { base: ipv4ToInt(m[1]) - (ipv4ToInt(m[1]) % size), size };
 }
 
-class DockerService {
+// Workspaces as containers of one Docker host. See base.js for the contract.
+class DockerRuntime extends WorkspaceRuntime {
   constructor() {
+    super();
     this.docker = new Docker();
     // External persistent network name (no Docker Compose prefix)
     this.network = process.env.DOCKER_NETWORK || 'xares-aicoder-network';
-    // Capture summaries by "<ip>/<file>", valid while mtime and size match
-    // (WebSocket captures are rewritten while the session runs)
-    this.conversationSummaries = new Map();
     this.activeContainers = new Map();
-    // Domain and port configuration
-    this.baseDomain = process.env.BASE_DOMAIN || 'localhost';
-    this.basePort = process.env.BASE_PORT || '80';
-    this.protocol = process.env.PROTOCOL || 'http';
     // Docker image configuration
     this.codeServerImage = process.env.CODESERVER_IMAGE || 'xares-aicoder-codeserver:latest';
-    // Disk usage display configuration
-    this.showDiskUsage = process.env.SHOW_DISK_USAGE === 'true';
-    // Proxy configuration
-    this.enableProxy = process.env.ENABLE_PROXY === 'true';
     // Internal networks for proxied workspaces (compose prefixed): one per
     // proxy, so Security Proxy workspaces cannot reach the unrestricted mitmproxy
     this.proxyNetwork = process.env.PROXY_NETWORK || 'xaresaicoder_xares-internal'; // LLM Logging Proxy
     this.securityNetwork = process.env.SECURITY_PROXY_NETWORK || 'xaresaicoder_xares-security'; // Security Proxy
     this.loggingDnsIp = process.env.DNSMASQ_IP || '172.30.0.2'; // dnsmasq on each internal network
     this.securityDnsIp = process.env.SECURITY_DNSMASQ_IP || '172.31.255.254';
-    this.nginxContainerName = process.env.NGINX_CONTAINER_NAME || 'xaresaicoder-nginx';
-    this.proxyHost = 'xaresaicoder-mitmproxy-logger:8080'; // mitmproxy container for LLM conversation logging
-    this.squidProxyHost = 'xaresaicoder-squid-proxy:3128'; // Squid proxy container for security whitelist filtering
-    // Default for workspaces that do not choose themselves (per-workspace sudoEnabled)
-    this.workspaceSudoEnabled = process.env.WORKSPACE_SUDO_ENABLED === 'true';
+    this.nginxContainerName = SERVICES.nginx.name;
     // 'default' = Docker's default seccomp profile; 'unconfined' only if some
     // tool really needs syscalls the default profile blocks
     this.seccompMode = process.env.WORKSPACE_SECCOMP === 'unconfined' ? 'unconfined' : 'default';
@@ -355,103 +144,24 @@ class DockerService {
   }
 
   // Single source of truth for workspace container settings. Used by both
-  // createWorkspaceContainer and createCloneContainer, so security and
+  // createWorkspace and createClone, so security and
   // resource settings cannot drift apart between the two paths.
-  // Returns { containerName, useProxy, spec } where spec is the
+  // Returns { containerName, spec } where spec is the
   // docker.createContainer() payload.
   buildContainerSpec(projectId, {
     image,
-    projectType,
     memoryLimit = '2g',
     cpuCores = '2',
     shmSize = '64m',
-    passwordProtected = false,
-    password = null,
     proxyMode = 'none',
-    gitRepository = null,
-    gitUrl = null,
-    gitUsername = null,
-    gitToken = null,
-    forgejo = null,
     sudoEnabled = this.workspaceSudoEnabled,
     proxyIp = null,
-    hostCapabilities = { ncpu: null, memTotal: null, diskQuota: false }
+    hostCapabilities = { ncpu: null, memTotal: null, diskQuota: false },
+    ...setup
   }) {
     const containerName = `workspace-${projectId}`;
     const useProxy = proxyMode !== 'none';
-    const activeProxyHost = proxyMode === 'security' ? this.squidProxyHost : this.proxyHost;
-    const hostSuffix = this.basePort !== '80' ? ':' + this.basePort : '';
-    let authFlag = 'none'; // Default to no auth
-    const envVars = [
-      `PROJECT_TYPE=${projectType}`,
-      `PROJECT_ID=${projectId}`,
-      `VSCODE_PROXY_URI=${this.protocol}://${projectId}-{{port}}.${this.baseDomain}${hostSuffix}/`,
-      `PROXY_DOMAIN=${projectId}.${this.baseDomain}${hostSuffix}`
-    ];
-
-    // Add proxy environment variables if THIS workspace uses proxy
-    if (useProxy) {
-      // Uppercase (used by some tools)
-      envVars.push(`HTTP_PROXY=http://${activeProxyHost}`);
-      envVars.push(`HTTPS_PROXY=http://${activeProxyHost}`);
-      envVars.push(`NO_PROXY=localhost,127.0.0.1,forgejo`);
-      // Lowercase (used by curl and many CLI tools)
-      envVars.push(`http_proxy=http://${activeProxyHost}`);
-      envVars.push(`https_proxy=http://${activeProxyHost}`);
-      envVars.push(`no_proxy=localhost,127.0.0.1,forgejo`);
-      // Tell Node.js to trust the proxy CA certificate
-      envVars.push(`NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/squid-ca.crt`);
-    }
-
-    if (passwordProtected && password) {
-      authFlag = 'password';
-      envVars.push(`PASSWORD=${password}`);
-    }
-
-    // Git server: the workspace's own Forgejo user and token (never the
-    // admin account). GIT_ADMIN_USER/GIT_ADMIN_PASSWORD carry the same values
-    // for setup_local_remote in code-server images built before FORGEJO_*.
-    if (process.env.ENABLE_GIT_SERVER === 'true') {
-      const protocol = process.env.PROTOCOL || 'http';
-      const baseDomain = process.env.BASE_DOMAIN || 'localhost';
-      const basePort = process.env.BASE_PORT || '80';
-
-      envVars.push(`GIT_SERVER_ENABLED=true`);
-      envVars.push(`GIT_SERVER_URL=http://forgejo:3000`);
-      if (forgejo && forgejo.user && forgejo.token) {
-        envVars.push(`FORGEJO_USER=${forgejo.user}`);
-        envVars.push(`FORGEJO_TOKEN=${forgejo.token}`);
-        envVars.push(`GIT_ADMIN_USER=${forgejo.user}`);
-        envVars.push(`GIT_ADMIN_PASSWORD=${forgejo.token}`);
-      }
-
-      // Build external Git server URL for display
-      let externalGitUrl;
-      if ((protocol === 'http' && basePort === '80') || (protocol === 'https' && basePort === '443')) {
-        externalGitUrl = `${protocol}://${baseDomain}/git`;
-      } else {
-        externalGitUrl = `${protocol}://${baseDomain}:${basePort}/git`;
-      }
-      envVars.push(`GIT_SERVER_EXTERNAL_URL=${externalGitUrl}`);
-    }
-
-    // Add Git repository configuration to environment if available
-    if (gitRepository) {
-      envVars.push(`GIT_REPO_NAME=${gitRepository.name}`);
-      envVars.push(`GIT_REMOTE_URL=${gitRepository.internalCloneUrl}`);
-      envVars.push(`GIT_WEB_URL=${gitRepository.webUrl}`);
-    }
-
-    // Add Git clone configuration if available
-    if (gitUrl) {
-      envVars.push(`GIT_CLONE_URL=${gitUrl}`);
-      if (gitUsername) {
-        envVars.push(`GIT_USERNAME=${gitUsername}`);
-      }
-      if (gitToken) {
-        envVars.push(`GIT_ACCESS_TOKEN=${gitToken}`);
-      }
-    }
+    const { env: envVars, command } = this.workspaceProcess(projectId, { ...setup, proxyMode });
 
     // Add GPU environment variables only if GPU is enabled
     const enableGpu = process.env.ENABLE_GPU === 'true';
@@ -546,23 +256,22 @@ class DockerService {
       // Explicit, because snapshots imported via export/import lose the image's USER
       User: 'coder',
       WorkingDir: '/workspace',
-      Cmd: ['code-server', '--bind-addr', '0.0.0.0:8082', '--auth', authFlag, '--proxy-domain', `${projectId}.${this.baseDomain}${hostSuffix}`, '/workspace']
+      Cmd: command
     };
 
-    return { containerName, useProxy, spec };
+    return { containerName, spec };
   }
 
-  async createWorkspaceContainer(projectId, projectType, authOptions = {}) {
+  async createWorkspace(projectId, projectType, options = {}) {
     try {
       const containerName = `workspace-${projectId}`;
-      const port = await this.findAvailablePort(8080);
 
       // Build the code-server image if it doesn't exist
       await this.ensureCodeServerImage();
 
-      const { proxyMode = 'none' } = authOptions;
-      const { useProxy, spec } = this.buildContainerSpec(projectId, {
-        ...authOptions,
+      const { proxyMode = 'none' } = options;
+      const { spec } = this.buildContainerSpec(projectId, {
+        ...options,
         image: this.codeServerImage,
         projectType,
         hostCapabilities: await this.getHostCapabilities()
@@ -574,7 +283,7 @@ class DockerService {
 
       // Docker reuses IPs: drop proxy logs left by a previous workspace at this
       // address before this one generates traffic (also keeps init domains).
-      if (useProxy) await this.resetProxyLogsForWorkspace(projectId);
+      if (options.onStarted) await options.onStarted();
 
       // Wait for code-server to be ready first
       await this.waitForWorkspaceReady(containerName);
@@ -588,7 +297,6 @@ class DockerService {
       this.activeContainers.set(projectId, {
         container,
         name: containerName,
-        port,
         createdAt: new Date(),
         projectType
       });
@@ -599,7 +307,7 @@ class DockerService {
       return {
         projectId,
         containerName,
-        workspaceUrl: `${this.protocol}://${projectId}.${this.baseDomain}${this.basePort !== '80' ? ':' + this.basePort : ''}/`,
+        workspaceUrl: this.workspaceUrl(projectId),
         status: 'running'
       };
 
@@ -610,190 +318,10 @@ class DockerService {
   }
 
   async initializeProject(container, projectType, proxyMode = 'none') {
-    const useProxy = proxyMode !== 'none';
-    const activeProxyHost = proxyMode === 'security' ? this.squidProxyHost : this.proxyHost;
     console.log(`Starting project initialization for type: ${projectType}`);
     try {
-      const commands = [
-        'git init',
-        'git config user.name "XaresAICoder User"',
-        'git config user.email "user@xaresaicoder.local"'
-      ];
-
-      // Configure sudo to preserve proxy environment variables when THIS workspace uses proxy.
-      // NODE_EXTRA_CA_CERTS must be kept too: `sudo npm install -g` otherwise loses the
-      // proxy CA trust and fails TLS verification against the MITM proxy, silently
-      // falling back to stale cached packages. (update_ai_agents needs no sudo.)
-      if (useProxy) {
-        commands.push('echo "Defaults env_keep += \\"HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy NODE_EXTRA_CA_CERTS\\"" | sudo tee /etc/sudoers.d/proxy > /dev/null');
-        commands.push('sudo chmod 440 /etc/sudoers.d/proxy');
-
-        // Parse proxy host and port from activeProxyHost (format: "host:port")
-        const [proxyHostName, proxyPort] = activeProxyHost.split(':');
-
-        // Configure Maven to use proxy and official repositories only
-        commands.push('mkdir -p ~/.m2');
-        commands.push('cat > ~/.m2/settings.xml << "EOF"\n' +
-          '<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"\n' +
-          '          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"\n' +
-          '          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 \n' +
-          '                              https://maven.apache.org/xsd/settings-1.2.0.xsd">\n' +
-          '  <proxies>\n' +
-          '    <proxy>\n' +
-          '      <id>workspace-proxy</id>\n' +
-          '      <active>true</active>\n' +
-          '      <protocol>http</protocol>\n' +
-          `      <host>${proxyHostName}</host>\n` +
-          `      <port>${proxyPort}</port>\n` +
-          '      <nonProxyHosts>localhost|127.0.0.1|forgejo</nonProxyHosts>\n' +
-          '    </proxy>\n' +
-          '  </proxies>\n' +
-          '  <mirrors>\n' +
-          '    <!-- Use official Maven Central only (whitelisted in proxy) -->\n' +
-          '    <mirror>\n' +
-          '      <id>maven-central</id>\n' +
-          '      <mirrorOf>central</mirrorOf>\n' +
-          '      <name>Maven Central</name>\n' +
-          '      <url>https://repo.maven.apache.org/maven2</url>\n' +
-          '    </mirror>\n' +
-          '  </mirrors>\n' +
-          '</settings>\n' +
-          'EOF');
-
-        // Configure Gradle to use proxy (gradle.properties)
-        commands.push('mkdir -p ~/.gradle');
-        commands.push('cat > ~/.gradle/gradle.properties << "EOF"\n' +
-          `systemProp.http.proxyHost=${proxyHostName}\n` +
-          `systemProp.http.proxyPort=${proxyPort}\n` +
-          'systemProp.http.nonProxyHosts=localhost|127.0.0.1|forgejo\n' +
-          `systemProp.https.proxyHost=${proxyHostName}\n` +
-          `systemProp.https.proxyPort=${proxyPort}\n` +
-          'systemProp.https.nonProxyHosts=localhost|127.0.0.1|forgejo\n' +
-          'EOF');
-
-        // Configure npm to trust proxy CA certificate (speeds up package installs)
-        commands.push('npm config set cafile /usr/local/share/ca-certificates/squid-ca.crt');
-
-        // Configure Gradle to use official repositories only (init.gradle)
-        commands.push('cat > ~/.gradle/init.gradle << "EOF"\n' +
-          '// Global Gradle configuration: Use official repositories only (whitelisted in proxy)\n' +
-          'allprojects {\n' +
-          '    buildscript {\n' +
-          '        repositories {\n' +
-          '            // Remove any configured repositories and use only whitelisted ones\n' +
-          '            clear()\n' +
-          '            mavenCentral()  // Official Maven Central\n' +
-          '            google()        // Official Google Maven\n' +
-          '        }\n' +
-          '    }\n' +
-          '    repositories {\n' +
-          '        // Remove any configured repositories and use only whitelisted ones\n' +
-          '        clear()\n' +
-          '        mavenCentral()  // Official Maven Central\n' +
-          '        google()        // Official Google Maven\n' +
-          '    }\n' +
-          '}\n' +
-          'EOF');
-      }
-
-      // Add Git remote configuration if repository was created (only when NOT cloning)
-      // For git-clone with createGitRepo, we'll set up remotes after cloning
-      commands.push('if [ -n "$GIT_REPO_NAME" ] && [ -n "$GIT_REMOTE_URL" ] && [ -z "$GIT_CLONE_URL" ]; then echo "Configuring Git remote for repository: $GIT_REPO_NAME"; git remote add origin "$GIT_REMOTE_URL"; git branch -M main; fi');
-
-      if (projectType === 'empty' || projectType === 'python-flask' || projectType === 'node-react' || projectType === 'java-spring') {
-        console.log(`Adding empty project setup commands (legacy type: ${projectType})`);
-        commands.push('setup_empty_project');
-        // Note: Legacy template types (python-flask, node-react, java-spring) now default to empty project
-      } else if (projectType === 'git-clone') {
-        console.log('Adding Git repository cloning commands');
-        // Create a single comprehensive command for Git cloning to avoid bash syntax issues
-        const gitCloneScript = `
-if [ -n "$GIT_CLONE_URL" ]; then
-  echo "Cloning Git repository: $GIT_CLONE_URL"
-
-  # Clean workspace completely (git clone needs empty directory)
-  find /workspace -mindepth 1 -delete 2>/dev/null || true
-
-  # For public repositories: simple clone without authentication
-  # For private repositories: embed credentials in URL only if provided
-  if [ -n "$GIT_ACCESS_TOKEN" ] && [ -n "$GIT_USERNAME" ]; then
-    # Private repository with username and token
-    PROTOCOL=$(echo "$GIT_CLONE_URL" | sed 's|://.*||')
-    URL_WITHOUT_PROTOCOL=$(echo "$GIT_CLONE_URL" | sed 's|^[^:]*://||')
-    CLONE_URL="\${PROTOCOL}://\${GIT_USERNAME}:\${GIT_ACCESS_TOKEN}@\${URL_WITHOUT_PROTOCOL}"
-    echo "Cloning private repository with authentication for $GIT_USERNAME"
-  elif [ -n "$GIT_ACCESS_TOKEN" ]; then
-    # Private repository with token only
-    PROTOCOL=$(echo "$GIT_CLONE_URL" | sed 's|://.*||')
-    URL_WITHOUT_PROTOCOL=$(echo "$GIT_CLONE_URL" | sed 's|^[^:]*://||')
-    CLONE_URL="\${PROTOCOL}://\${GIT_ACCESS_TOKEN}@\${URL_WITHOUT_PROTOCOL}"
-    echo "Cloning private repository with token authentication"
-  else
-    # Public repository - use URL as-is
-    CLONE_URL="$GIT_CLONE_URL"
-    echo "Cloning public repository (no authentication required)"
-  fi
-
-  # Clone directly into workspace directory
-  if git clone "\$CLONE_URL" /workspace; then
-    cd /workspace
-    echo "✅ Repository cloned successfully to /workspace"
-
-    # Configure Git user for this repository
-    git config user.name "XaresAICoder User"
-    git config user.email "user@xaresaicoder.local"
-
-    # Set up dual remotes if local Forgejo repository was also created
-    if [ -n "$GIT_REPO_NAME" ] && [ -n "$GIT_REMOTE_URL" ]; then
-      echo "🔀 Setting up dual remotes (local Forgejo + external repo)"
-
-      # Rename cloned 'origin' to 'github' for external repo
-      if git remote rename origin github 2>/dev/null; then
-        echo "✅ External repo configured as 'github' remote"
-      fi
-
-      # Add local Forgejo as 'origin' (main remote)
-      if git remote add origin "$GIT_REMOTE_URL" 2>/dev/null; then
-        echo "✅ Local Forgejo configured as 'origin' remote"
-
-        # Push all branches to local Forgejo
-        if git push -u origin --all 2>/dev/null; then
-          echo "✅ Pushed branches to local Forgejo"
-        fi
-
-        # Push tags if any exist
-        if [ -n "$(git tag)" ]; then
-          git push origin --tags 2>/dev/null && echo "✅ Pushed tags to local Forgejo"
-        fi
-
-        echo "📋 Git remotes configured:"
-        git remote -v | sed -E 's#(://)[^/@[:space:]]+@#\\1***@#'
-      else
-        echo "⚠️  Failed to add local Forgejo remote"
-      fi
-    else
-      # Only set up persistent credentials for private repositories (single remote mode)
-      if [ -n "$GIT_ACCESS_TOKEN" ]; then
-        git remote set-url origin "\$CLONE_URL"
-        echo "✅ Remote URL configured with credentials for future git operations"
-      fi
-    fi
-
-    echo "Repository contents:"
-    git status --short || true
-  else
-    echo "❌ Failed to clone repository: $GIT_CLONE_URL"
-    echo "The workspace will start with an empty project instead."
-  fi
-fi`.trim();
-        commands.push(gitCloneScript);
-      }
-
-      // Note: No automatic push - template files are not committed
-      // Users can commit and push their initial files when ready
-
       // Run commands as root but set proper ownership afterward
-      for (const cmd of commands) {
+      for (const cmd of this.projectInitCommands(projectType, proxyMode)) {
         console.log(`Executing: ${cmd}`);
         const fullCmd = `source /home/coder/.bashrc && cd /workspace && ${cmd}`;
         
@@ -894,19 +422,6 @@ fi`.trim();
     return false;
   }
 
-  async streamToString(stream) {
-    return new Promise((resolve, reject) => {
-      let data = '';
-      stream.on('data', chunk => {
-        data += chunk.toString();
-      });
-      stream.on('end', () => {
-        resolve(data);
-      });
-      stream.on('error', reject);
-    });
-  }
-
   async ensureCodeServerImage() {
     try {
       await this.docker.getImage(this.codeServerImage).inspect();
@@ -1003,26 +518,7 @@ fi`.trim();
     }
   }
 
-  formatBytes(bytes) {
-    if (bytes === 0) return '0 B';
-    if (bytes < 1024) return bytes + ' B';
-
-    const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(1024));
-    const size = bytes / Math.pow(1024, i);
-
-    // For sizes >= 1GB, show 1 decimal place
-    // For sizes < 1GB, show appropriate precision
-    if (i >= 3) {
-      return size.toFixed(1) + ' ' + sizes[i];
-    } else if (i >= 2) {
-      return size.toFixed(size < 10 ? 1 : 0) + ' ' + sizes[i];
-    } else {
-      return Math.round(size) + ' ' + sizes[i];
-    }
-  }
-
-  async getAllProjectStatuses() {
+  async getAllWorkspaceStatuses() {
     try {
       // Get all containers and filter manually (Docker filter syntax can be tricky)
       const containers = await this.docker.listContainers({
@@ -1049,7 +545,7 @@ fi`.trim();
           statusMap.set(projectId, {
             projectId,
             status,
-            workspaceUrl: `${this.protocol}://${projectId}.${this.baseDomain}${this.basePort !== '80' ? ':' + this.basePort : ''}/`,
+            workspaceUrl: this.workspaceUrl(projectId),
             createdAt: new Date(container.Created * 1000),
             projectType: 'unknown', // Will be preserved from stored data
             containerInfo: {
@@ -1069,7 +565,7 @@ fi`.trim();
     }
   }
 
-  async getProjectStatus(projectId) {
+  async getWorkspaceStatus(projectId) {
     const containerName = `workspace-${projectId}`;
 
     try {
@@ -1096,7 +592,7 @@ fi`.trim();
       return {
         projectId,
         status,
-        workspaceUrl: `${this.protocol}://${projectId}.${this.baseDomain}${this.basePort !== '80' ? ':' + this.basePort : ''}/`,
+        workspaceUrl: this.workspaceUrl(projectId),
         createdAt: workspace.createdAt,
         projectType: workspace.projectType,
         diskUsage: diskUsage,
@@ -1171,508 +667,62 @@ fi`.trim();
     }
   }
 
-  // Gives a new workspace a clean slate at its (possibly reused) IP: clears
-  // recorded domains and archives captured LLM conversations left by an
-  // earlier workspace. Non-fatal: logging must never block creation.
-  async resetProxyLogsForWorkspace(projectId) {
-    try {
-      const ip = await this.getWorkspaceIPAddress(projectId);
-      if (ip) await this.resetProxyLogsForIp(ip);
-    } catch (e) {
-      console.warn(`Could not reset proxy logs for ${projectId}: ${e.message}`);
-    }
-  }
-
-  async resetProxyLogsForIp(ip) {
-    await this.clearRecordedDomains(ip);
-    await this.archiveLLMConversations(ip);
-  }
-
-  // Moves the conversations stored under an IP to llm_conversations/_archive/
-  // (not served by the API) instead of deleting them: the IP may have been
-  // released by a *stopped* workspace whose owner still wants its captures.
-  async archiveLLMConversations(ipAddress) {
-    const containers = await this.docker.listContainers();
-    const mitmproxyContainer = containers.find(c =>
-      c.Names.some(name => name.includes('mitmproxy-logger'))
-    );
-    if (!mitmproxyContainer) return;
-
-    const container = this.docker.getContainer(mitmproxyContainer.Id);
-    const exec = await container.exec({
-      Cmd: ['sh', '-c',
-        'd=/var/log/mitmproxy/llm_conversations; [ -d "$d/$1" ] || exit 0; ' +
-        'mkdir -p "$d/_archive" && mv "$d/$1" "$d/_archive/$1-$(date -u +%Y%m%dT%H%M%SZ)" && echo archived',
-        'sh', ipAddress],
-      AttachStdout: true,
-      AttachStderr: true
-    });
-    const output = await this.streamToString(await exec.start());
-    if (output.includes('archived')) {
-      console.log(`Archived LLM conversations previously stored for IP ${ipAddress}`);
-    }
-  }
-
-  /**
-   * Get LLM conversations for workspace by IP address
-   * Reads JSON conversation logs from mitmproxy logger
-   */
-  async getLLMConversationsForWorkspace(ipAddress, limit = 100, offset = 0, filters = {}) {
-    try {
-      const containers = await this.docker.listContainers();
-      const mitmproxyContainer = containers.find(c =>
-        c.Names.some(name => name.includes('mitmproxy-logger'))
-      );
-
-      if (!mitmproxyContainer) {
-        console.error('mitmproxy container not found');
-        return [];
-      }
-
-      const container = this.docker.getContainer(mitmproxyContainer.Id);
-
-      // List JSON files in workspace directory, sorted by timestamp
-      const exec = await container.exec({
-        Cmd: ['bash', '-c',
-          `find /var/log/mitmproxy/llm_conversations/${ipAddress} -name "*.json" -type f 2>/dev/null | sort -r | head -n ${limit + offset} | tail -n ${limit}`
-        ],
-        AttachStdout: true,
-        AttachStderr: true
-      });
-
-      const stream = await exec.start();
-      const output = await this.streamToString(stream);
-      const files = output.trim().split('\n').filter(f => f);
-
-      // Read and parse each file
-      const conversations = [];
-      for (const file of files) {
-        const readExec = await container.exec({
-          Cmd: ['cat', file],
-          AttachStdout: true,
-          AttachStderr: true
-        });
-
-        const readStream = await readExec.start();
-        const content = await this.streamToString(readStream);
-
-        try {
-          const conversation = redactConversation(JSON.parse(content));
-          // File name (without .json) – needed to delete WebSocket captures,
-          // whose file name differs from their timestamp.
-          conversation._file = file.split('/').pop().replace(/\.json$/, '');
-
-          // Apply filters if provided
-          if (filters.model && conversation.parsed_request?.model !== filters.model) {
-            continue;
-          }
-          if (filters.dateFrom && conversation.timestamp < filters.dateFrom) {
-            continue;
-          }
-          if (filters.dateTo && conversation.timestamp > filters.dateTo) {
-            continue;
-          }
-
-          conversations.push(conversation);
-        } catch (parseError) {
-          console.error(`Failed to parse ${file}:`, parseError);
-        }
-      }
-
-      return conversations;
-
-    } catch (error) {
-      console.error('Error reading LLM conversations:', error);
-      return [];
-    }
-  }
-
-  async getMitmproxyContainer() {
-    const containers = await this.docker.listContainers();
-    const info = containers.find(c => c.Names.some(name => name.includes('mitmproxy-logger')));
-    return info ? this.docker.getContainer(info.Id) : null;
-  }
-
-  async execToString(container, cmd) {
-    const exec = await container.exec({ Cmd: cmd, AttachStdout: true, AttachStderr: true });
-    return this.streamToString(await exec.start());
-  }
-
-  /**
-   * Summaries of a workspace's LLM captures, newest first:
-   * { conversations: [summary], total, nextOffset }. Reads each capture once and keeps the
-   * summary in memory until the file changes.
-   */
-  async getLLMConversationSummaries(ipAddress, limit = 50, offset = 0, filters = {}) {
-    try {
-      const container = await this.getMitmproxyContainer();
-      if (!container) {
-        console.error('mitmproxy container not found');
-        return { conversations: [], total: 0 };
-      }
-      const dir = `/var/log/mitmproxy/llm_conversations/${ipAddress}`;
-      const listing = await this.execToString(container, ['sh', '-c',
-        `find ${dir} -maxdepth 1 -name "*.json" -type f -printf "%f %T@ %s\\n" 2>/dev/null | sort -r`]);
-      const entries = listing.trim().split('\n').filter(Boolean).map(line => {
-        const [name, mtime, size] = line.split(' ');
-        return { name, mtime, size: Number(size) };
-      });
-      const page = entries.slice(offset, offset + limit);
-      const conversations = [];
-      for (const entry of page) {
-        const key = `${ipAddress}/${entry.name}`;
-        const stamp = `${entry.mtime}:${entry.size}`;
-        let cached = this.conversationSummaries.get(key);
-        if (!cached || cached.stamp !== stamp) {
-          const content = await this.execToString(container, ['cat', `${dir}/${entry.name}`]);
-          let summary;
-          try {
-            summary = summarizeConversation(JSON.parse(content), entry.name.replace(/\.json$/, ''), entry.size);
-          } catch (parseError) {
-            console.error(`Failed to parse ${key}:`, parseError.message);
-            continue;
-          }
-          cached = { stamp, summary };
-          this.conversationSummaries.set(key, cached);
-          if (this.conversationSummaries.size > 5000) {
-            this.conversationSummaries.delete(this.conversationSummaries.keys().next().value);
-          }
-        }
-        const s = cached.summary;
-        if (filters.model && s.model !== filters.model) continue;
-        if (filters.dateFrom && s.timestamp < filters.dateFrom) continue;
-        if (filters.dateTo && s.timestamp > filters.dateTo) continue;
-        conversations.push(s);
-      }
-      // Skipped entries (unreadable, filtered) still count for the offset,
-      // or the next page would repeat captures
-      return { conversations, total: entries.length, nextOffset: offset + page.length };
-    } catch (error) {
-      console.error('Error reading LLM conversation summaries:', error);
-      return { conversations: [], total: 0 };
-    }
-  }
-
-  /**
-   * One complete LLM capture (credentials redacted), or null if it does not
-   * exist. `file` is the capture file name without .json (checked by the route).
-   */
-  async getLLMConversation(ipAddress, file) {
-    const container = await this.getMitmproxyContainer();
-    if (!container) return null;
-    const path = `/var/log/mitmproxy/llm_conversations/${ipAddress}/${file}.json`;
-    const content = await this.execToString(container, ['sh', '-c', `test -f "$1" && cat "$1"`, 'sh', path]);
-    if (!content.trim()) return null;
-    const conversation = redactConversation(JSON.parse(content));
-    conversation._file = file;
-    return conversation;
-  }
-
-  forgetConversationSummaries(ipAddress, file = null) {
-    const prefix = `${ipAddress}/`;
-    for (const key of [...this.conversationSummaries.keys()]) {
-      if (file ? key === `${prefix}${file}.json` : key.startsWith(prefix)) {
-        this.conversationSummaries.delete(key);
-      }
-    }
-  }
-
-  /**
-   * Get recorded domains for a workspace by IP address
-   * Reads domain tracking JSON from mitmproxy logger
-   */
-  async getRecordedDomainsForWorkspace(ipAddress) {
-    try {
-      const containers = await this.docker.listContainers();
-      const mitmproxyContainer = containers.find(c =>
-        c.Names.some(name => name.includes('mitmproxy-logger'))
-      );
-
-      if (!mitmproxyContainer) {
-        console.error('mitmproxy container not found');
-        return {};
-      }
-
-      const container = this.docker.getContainer(mitmproxyContainer.Id);
-
-      const exec = await container.exec({
-        Cmd: ['cat', `/var/log/mitmproxy/domains/${ipAddress}.json`],
-        AttachStdout: true,
-        AttachStderr: true
-      });
-
-      const stream = await exec.start();
-      const output = await this.streamToString(stream);
-
-      if (!output.trim()) {
-        return {};
-      }
-
-      return JSON.parse(output);
-    } catch (error) {
-      console.error('Error reading recorded domains:', error);
-      return {};
-    }
-  }
-
-  /**
-   * Categorize domains by known patterns for display
-   */
-  categorizeDomainsForDisplay(domains) {
-    const categories = {
-      'Package Managers': [],
-      'AI APIs': [],
-      'Documentation': [],
-      'Version Control': [],
-      'System': [],
-      'Other': []
-    };
-
-    const patterns = {
-      'Package Managers': [
-        'pypi.org', 'pythonhosted.org', 'npmjs.org', 'npmjs.com', 'yarnpkg.com',
-        'registry.npmjs.org', 'maven.org', 'maven.apache.org', 'repo.maven.apache.org',
-        'dl.google.com', 'maven.google.com', 'jitpack.io', 'repo.spring.io',
-        'rubygems.org', 'crates.io', 'pkg.go.dev', 'proxy.golang.org',
-        'packagist.org', 'nuget.org', 'hex.pm', 'pub.dev',
-        'open-vsx.org', 'openvsx.org', 'eclipsecontent.org'
-      ],
-      'AI APIs': [
-        'openai.com', 'anthropic.com', 'googleapis.com', 'google.dev',
-        'opencode.ai', 'huggingface.co', 'ollama.ai', 'ollama.com',
-        'z.ai', 'api.z.ai', 'cohere.ai', 'mistral.ai',
-        'githubcopilot.com', 'kilo.ai', 'cline.bot'
-      ],
-      'Documentation': [
-        'docs.python.org', 'developer.mozilla.org', 'nodejs.org',
-        'stackoverflow.com', 'stackexchange.com', 'readthedocs.io',
-        'readthedocs.org', 'docs.rs', 'doc.rust-lang.org',
-        'devdocs.io', 'w3schools.com'
-      ],
-      'Version Control': [
-        'github.com', 'githubusercontent.com', 'gitlab.com', 'bitbucket.org',
-        'forgejo', 'gitea.io', 'codeberg.org'
-      ],
-      'System': [
-        'debian.org', 'ubuntu.com', 'nodesource.com', 'apache.org',
-        'cloudflare.com', 'akamaihd.net', 'fastly.net'
-      ]
-    };
-
-    for (const [domain, data] of Object.entries(domains)) {
-      let categorized = false;
-      for (const [category, domainPatterns] of Object.entries(patterns)) {
-        if (domainPatterns.some(p => domain === p || domain.endsWith('.' + p))) {
-          categories[category].push({ domain, ...data });
-          categorized = true;
-          break;
-        }
-      }
-      if (!categorized) {
-        categories['Other'].push({ domain, ...data });
-      }
-    }
-
-    // Remove empty categories
-    for (const key of Object.keys(categories)) {
-      if (categories[key].length === 0) {
-        delete categories[key];
-      }
-    }
-
-    return categories;
-  }
-
-  /**
-   * Delete all LLM conversations for a workspace
-   */
-  async deleteAllLLMConversations(ipAddress) {
-    this.forgetConversationSummaries(ipAddress);
-    try {
-      const containers = await this.docker.listContainers();
-      const mitmproxyContainer = containers.find(c =>
-        c.Names.some(name => name.includes('mitmproxy-logger'))
-      );
-
-      if (!mitmproxyContainer) {
-        throw new Error('mitmproxy container not found');
-      }
-
-      const container = this.docker.getContainer(mitmproxyContainer.Id);
-
-      // Delete the entire workspace directory
-      const exec = await container.exec({
-        Cmd: ['rm', '-rf', `/var/log/mitmproxy/llm_conversations/${ipAddress}`],
-        AttachStdout: true,
-        AttachStderr: true
-      });
-
-      await exec.start();
-
-      console.log(`Deleted all LLM conversations for IP ${ipAddress}`);
-
-    } catch (error) {
-      console.error('Error deleting all LLM conversations:', error);
-      throw error;
-    }
-  }
-
-  /**
-   * Clear recorded domain data for a workspace IP
-   */
-  async clearRecordedDomains(ipAddress) {
-    try {
-      const containers = await this.docker.listContainers();
-      const mitmproxyContainer = containers.find(c =>
-        c.Names.some(name => name.includes('mitmproxy-logger'))
-      );
-
-      if (!mitmproxyContainer) return;
-
-      const container = this.docker.getContainer(mitmproxyContainer.Id);
-      const exec = await container.exec({
-        Cmd: ['rm', '-f', `/var/log/mitmproxy/domains/${ipAddress}.json`],
-        AttachStdout: true,
-        AttachStderr: true
-      });
-      await exec.start();
-
-      console.log(`Cleared recorded domains for IP ${ipAddress}`);
-    } catch (error) {
-      console.error('Error clearing recorded domains:', error);
-    }
-  }
-
-  /**
-   * Delete a specific LLM conversation file
-   */
-  async deleteLLMConversation(ipAddress, timestamp) {
-    this.forgetConversationSummaries(ipAddress, timestamp);
-    try {
-      const containers = await this.docker.listContainers();
-      const mitmproxyContainer = containers.find(c =>
-        c.Names.some(name => name.includes('mitmproxy-logger'))
-      );
-
-      if (!mitmproxyContainer) {
-        throw new Error('mitmproxy container not found');
-      }
-
-      const container = this.docker.getContainer(mitmproxyContainer.Id);
-
-      // Delete the specific conversation file
-      const filename = `${timestamp}.json`;
-      const exec = await container.exec({
-        Cmd: ['rm', '-f', `/var/log/mitmproxy/llm_conversations/${ipAddress}/${filename}`],
-        AttachStdout: true,
-        AttachStderr: true
-      });
-
-      await exec.start();
-
-      console.log(`Deleted LLM conversation ${filename} for IP ${ipAddress}`);
-
-    } catch (error) {
-      console.error('Error deleting LLM conversation:', error);
-      throw error;
-    }
-  }
-
-  // Helper method to convert Docker exec stream to string
-  async streamToString(stream) {
+  // { stdout, stderr } of a Docker exec stream (removes its 8-byte headers)
+  readStream(stream) {
     return new Promise((resolve, reject) => {
       const stdout = [];
       const stderr = [];
-
-      // Demultiplex Docker stream (removes 8-byte headers)
       this.docker.modem.demuxStream(stream,
-        {
-          write: (chunk) => stdout.push(chunk)
-        },
-        {
-          write: (chunk) => stderr.push(chunk)
-        }
+        { write: (chunk) => stdout.push(chunk) },
+        { write: (chunk) => stderr.push(chunk) }
       );
-
-      stream.on('end', () => {
-        const output = Buffer.concat(stdout).toString('utf8');
-        resolve(output);
-      });
+      stream.on('end', () => resolve({
+        stdout: Buffer.concat(stdout).toString('utf8'),
+        stderr: Buffer.concat(stderr).toString('utf8')
+      }));
       stream.on('error', reject);
     });
   }
 
-  // Parse squid log format into structured data
-  parseSquidLogs(logText) {
-    // Squid log format: %ts.%03tu %6tr %>a %Ss/%03>Hs %<st %rm %ru %[un %Sh/%<a %mt
-    // Example: 1638360000.123 100 172.30.0.3 TCP_MISS/200 1234 GET http://example.com/path - HIER_DIRECT/93.184.216.34 text/html
-    return logText.split('\n')
-      .filter(line => line.trim())
-      .map(line => {
-        const parts = line.split(/\s+/);
-        if (parts.length < 7) {
-          return {
-            rawLine: line,
-            timestamp: null,
-            duration: null,
-            clientIP: null,
-            status: null,
-            bytes: null,
-            method: null,
-            url: null
-          };
-        }
-        return {
-          timestamp: parts[0],
-          duration: parts[1],
-          clientIP: parts[2],
-          status: parts[3],
-          bytes: parts[4],
-          method: parts[5],
-          url: parts[6],
-          rawLine: line
-        };
-      });
+  async streamToString(stream) {
+    return (await this.readStream(stream)).stdout;
   }
 
-  // Get squid logs filtered by workspace IP address
-  // `since` (Date) hides lines from an earlier workspace that had this IP
-  async getSquidLogsForWorkspace(ipAddress, lines = 50, since = null) {
-    try {
-      // Find squid container dynamically (more robust than hardcoding name)
-      const containers = await this.docker.listContainers();
-      const squidContainerInfo = containers.find(c =>
-        c.Names.some(name => name.includes('squid-proxy'))
-      );
-
-      if (!squidContainerInfo) {
-        console.error('Squid proxy container not found');
-        return [];
-      }
-
-      const squidContainer = this.docker.getContainer(squidContainerInfo.Id);
-
-      // Execute command to read and filter logs
-      // Field 3 of the 'detailed' logformat is the client IP. Exact match, so
-      // 172.30.0.1 does not also return 172.30.0.10–19 and 172.30.0.100+.
-      // Field 1 is the epoch timestamp.
-      const sinceEpoch = since ? Math.floor(new Date(since).getTime() / 1000) || 0 : 0;
-      const exec = await squidContainer.exec({
-        Cmd: ['sh', '-c', 'tail -n 5000 /var/log/squid/access.log | awk -v ip="$1" -v since="$3" \'$3 == ip && $1 + 0 >= since + 0\' | tail -n "$2"',
-          'sh', ipAddress, String(lines), String(sinceEpoch)],
-        AttachStdout: true,
-        AttachStderr: true
-      });
-
-      const stream = await exec.start();
-      const output = await this.streamToString(stream);
-
-      // Parse squid logs
-      return this.parseSquidLogs(output);
-    } catch (error) {
-      console.error('Error reading squid logs:', error);
-      return [];
+  // Container of a platform service, or null. nginx has a fixed name (with a
+  // scan as fallback); the others are found among the running containers.
+  async findServiceContainer(service) {
+    const { name, match } = SERVICES[service];
+    if (name) {
+      const container = this.docker.getContainer(name);
+      if (await container.inspect().then(() => true, () => false)) return container;
     }
+    const containers = await this.docker.listContainers();
+    const found = containers.find(c => (match
+      ? c.Names.some(n => n.includes(match))
+      : (c.Names || []).some(n => n.includes(service)) || (c.Image || '').includes(service)));
+    return found ? this.docker.getContainer(found.Id) : null;
+  }
+
+  async hasService(service) {
+    return (await this.findServiceContainer(service)) !== null;
+  }
+
+  async execInService(service, argv) {
+    const container = await this.findServiceContainer(service);
+    if (!container) {
+      const error = new Error(`${SERVICES[service].label} container not found`);
+      error.code = 'SERVICE_NOT_FOUND';
+      throw error;
+    }
+    const exec = await container.exec({ Cmd: argv, AttachStdout: true, AttachStderr: true });
+    const { stdout, stderr } = await this.readStream(await exec.start({}));
+    // The output can end a moment before Docker knows the exit code
+    let info = await exec.inspect();
+    for (let i = 0; info.Running && i < 40; i++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      info = await exec.inspect();
+    }
+    return { stdout, stderr, exitCode: info.ExitCode };
   }
 
   async startWorkspace(projectId, proxyMode = 'none', proxyIp = null) {
@@ -1779,22 +829,7 @@ fi`.trim();
   async updateWorkspacePassword(projectId, password) {
     const containerName = `workspace-${projectId}`;
     const configPath = '/home/coder/.config/code-server/config.yaml';
-
-    // Build new code-server config.yaml content
-    // Password is single-quoted in YAML; internal single quotes are escaped by doubling ('')
-    const yamlPassword = password ? password.replace(/'/g, "''") : '';
-    const configContent = password
-      ? `bind-addr: 0.0.0.0:8082\nauth: password\npassword: '${yamlPassword}'\ncert: false\ndisable-telemetry: true\ndisable-update-check: true\n`
-      : `bind-addr: 0.0.0.0:8082\nauth: none\ncert: false\ndisable-telemetry: true\ndisable-update-check: true\n`;
-
-    // Build the entrypoint auth override file content (secondary mechanism)
-    let overrideContent;
-    if (password) {
-      const escapedPassword = password.replace(/'/g, "'\\''");
-      overrideContent = `AUTH_FLAG=password\nexport PASSWORD='${escapedPassword}'\n`;
-    } else {
-      overrideContent = `AUTH_FLAG=none\nunset PASSWORD\n`;
-    }
+    const { configContent, overrideContent } = this.passwordFiles(password);
 
     try {
       const container = this.docker.getContainer(containerName);
@@ -1850,8 +885,8 @@ fi`.trim();
   }
 
   /**
-   * Commit a workspace container to a snapshot image (for cloning, or with
-   * another repo for rebuildWorkspaceContainer).
+   * Commit a workspace container to a snapshot image (for createSnapshot, or
+   * with another repo for rebuildWorkspace).
    * Works on both running and stopped containers.
    */
   async commitContainer(projectId, snapshotRepo = `clone-snapshot-${projectId}`) {
@@ -1973,16 +1008,25 @@ fi`.trim();
     return sanitizedImage;
   }
 
+  // Image name of a snapshot without the source workspace's credentials
+  async createSnapshot(projectId, { keepAiLogins = false } = {}) {
+    const rawImage = await this.commitContainer(projectId);
+    return this.sanitizeSnapshot(rawImage, { keepAiLogins });
+  }
+
+  async removeSnapshot(imageName) {
+    await this.removeSnapshotImage(imageName);
+  }
+
   /**
    * Create a clone container from a committed snapshot image.
-   * Similar to createWorkspaceContainer but uses the snapshot and skips project initialization.
+   * Similar to createWorkspace but uses the snapshot and skips project initialization.
    */
-  async createCloneContainer(projectId, snapshotImage, options = {}) {
+  async createClone(projectId, snapshotImage, options = {}) {
     try {
       const containerName = `workspace-${projectId}`;
-      const port = await this.findAvailablePort(8080);
 
-      const { useProxy, spec } = this.buildContainerSpec(projectId, {
+      const { spec } = this.buildContainerSpec(projectId, {
         ...options,
         image: snapshotImage,
         projectType: 'clone',
@@ -2000,7 +1044,7 @@ fi`.trim();
       console.log(`Clone container ${containerName} started`);
 
       // Docker reuses IPs: drop proxy logs left by a previous workspace at this address
-      if (useProxy) await this.resetProxyLogsForWorkspace(projectId);
+      if (options.onStarted) await options.onStarted();
 
       // Wait for code-server to be ready (no project initialization needed — filesystem is cloned)
       await this.waitForWorkspaceReady(containerName);
@@ -2010,7 +1054,6 @@ fi`.trim();
       this.activeContainers.set(projectId, {
         container,
         name: containerName,
-        port,
         createdAt: new Date(),
         projectType: 'clone'
       });
@@ -2018,7 +1061,7 @@ fi`.trim();
       return {
         projectId,
         containerName,
-        workspaceUrl: `${this.protocol}://${projectId}.${this.baseDomain}${this.basePort !== '80' ? ':' + this.basePort : ''}/`,
+        workspaceUrl: this.workspaceUrl(projectId),
         status: 'running'
       };
 
@@ -2028,11 +1071,6 @@ fi`.trim();
     }
   }
 
-  /**
-   * Create a new branch in a clone workspace and push it to origin.
-   * The clone already has the source's git remote (credentials baked into snapshot).
-   * Non-throwing: returns false on error so clone still works without its own branch.
-   */
   // Runs a bash script as the workspace user. Resolves { exitCode, output }.
   async execInWorkspace(projectId, script, args = []) {
     const container = this.docker.getContainer(`workspace-${projectId}`);
@@ -2047,44 +1085,6 @@ fi`.trim();
     const output = await this.streamToString(await exec.start({}));
     const { ExitCode } = await exec.inspect();
     return { exitCode: ExitCode, output: output.trim() };
-  }
-
-  // Remotes of /workspace that point to the platform's Forgejo:
-  // [{ name, owner, repo }] (credentials are not returned)
-  async listForgejoRemotes(projectId) {
-    const { exitCode, output } = await this.execInWorkspace(projectId,
-      'git -C /workspace rev-parse --git-dir >/dev/null 2>&1 || exit 0; git -C /workspace remote -v');
-    if (exitCode !== 0) return [];
-    const remotes = new Map();
-    for (const line of output.split('\n')) {
-      const m = /^(\S+)\s+https?:\/\/(?:[^@\s]+@)?forgejo:3000\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\s+\((?:fetch|push)\)$/.exec(line.trim());
-      if (m) remotes.set(m[1], { name: m[1], owner: m[2], repo: m[3] });
-    }
-    return [...remotes.values()];
-  }
-
-  async setGitRemote(projectId, name, url) {
-    const { exitCode, output } = await this.execInWorkspace(projectId,
-      'git -C /workspace remote set-url "$1" "$2" 2>/dev/null || git -C /workspace remote add "$1" "$2"', [name, url]);
-    if (exitCode !== 0) throw new Error(`Setting remote ${name} failed: ${output}`);
-  }
-
-  // Points origin at the clone's own repository and pushes all branches and
-  // tags (nothing to push without commits). Returns false and logs why if
-  // that fails.
-  async pushToOwnRepo(projectId, url) {
-    const { exitCode, output } = await this.execInWorkspace(projectId, [
-      'cd /workspace 2>/dev/null && git rev-parse --git-dir >/dev/null 2>&1 || git init -q -b main /workspace || exit 3',
-      'cd /workspace',
-      'git remote set-url origin "$1" 2>/dev/null || git remote add origin "$1" || exit 4',
-      'git rev-parse --verify HEAD >/dev/null 2>&1 || { echo "no commits to push"; exit 0; }',
-      'git push -u origin --all 2>&1 && git push origin --tags 2>&1'
-    ].join('\n'), [url]);
-    if (exitCode !== 0) {
-      console.warn(`Pushing workspace-${projectId} to its own repository failed (${exitCode}): ${output.replace(/\/\/[^@\s]+@/g, '//***@')}`);
-      return false;
-    }
-    return true;
   }
 
   /**
@@ -2103,7 +1103,7 @@ fi`.trim();
   // Memory and CPU of an existing container (running or stopped). Docker set
   // the swap limit to twice the memory at creation; it has to follow, or a
   // larger memory limit is refused.
-  async updateContainerResources(projectId, { memoryLimit, cpuCores }) {
+  async updateResources(projectId, { memoryLimit, cpuCores }) {
     const memory = this.parseMemoryLimit(memoryLimit);
     const { ncpu } = await this.getHostCapabilities();
     await this.docker.getContainer(`workspace-${projectId}`).update({
@@ -2121,12 +1121,12 @@ fi`.trim();
    * workspace is stopped for it and started again if it was running. On
    * failure the old container comes back. Returns { status }.
    */
-  async rebuildWorkspaceContainer(projectId, { memoryLimit, cpuCores, shmSize }) {
+  async rebuildWorkspace(projectId, { memoryLimit, cpuCores, shmSize }) {
     const name = `workspace-${projectId}`;
     const info = await this.docker.getContainer(name).inspect();
     const old = this.docker.getContainer(info.Id);
     const wasRunning = info.State.Running;
-    if (wasRunning) await this.stopWorkspaceContainer(projectId);
+    if (wasRunning) await this.stopWorkspace(projectId);
 
     const image = await this.commitContainer(projectId, `workspace-rebuild-${projectId}`);
     // Not "workspace-…": nothing that looks for workspace containers sees it
@@ -2215,7 +1215,7 @@ fi`.trim();
     }
   }
 
-  async stopWorkspaceContainer(projectId) {
+  async stopWorkspace(projectId) {
     const containerName = `workspace-${projectId}`;
     
     try {
@@ -2273,7 +1273,7 @@ fi`.trim();
     }
   }
 
-  async stopWorkspace(projectId) {
+  async removeWorkspace(projectId) {
     const containerName = `workspace-${projectId}`;
     
     try {
@@ -2287,30 +1287,17 @@ fi`.trim();
       
       await container.remove();
       this.activeContainers.delete(projectId);
+      await this.removeRebuildImages(projectId);
       return { success: true };
     } catch (error) {
       if (error.statusCode === 404) {
         // Container already doesn't exist, consider it success
         this.activeContainers.delete(projectId);
+        await this.removeRebuildImages(projectId);
         return { success: true };
       }
       throw new Error(`Failed to stop workspace: ${error.message}`);
     }
-  }
-
-  async findAvailablePort(startPort) {
-    // In a real implementation, you would check for available ports
-    // For now, return a port based on project count
-    return startPort + this.activeContainers.size;
-  }
-
-  async cleanupInactiveWorkspaces() {
-    // Automatic cleanup functionality removed
-    // This method is kept for backward compatibility with manual cleanup endpoint
-    console.log('Manual cleanup triggered - removing orphaned project metadata');
-    
-    // Only clean up project metadata for containers that no longer exist
-    // This is safe and helps keep the project list accurate
   }
 
   // Network validation and recovery methods
@@ -2594,35 +1581,7 @@ fi`.trim();
         AttachStderr: true
       });
       const stream = await exec.start({});
-      const output = await this.streamToString(stream);
-
-      const ports = new Set();
-      // /proc/net/tcp(6) line format (whitespace-separated):
-      //   sl  local_address  rem_address  st  ...
-      // local_address = HEX_IP:HEX_PORT; state 0A = TCP_LISTEN.
-      for (const line of output.split('\n')) {
-        const parts = line.trim().split(/\s+/);
-        if (parts.length < 4) continue;
-        const local = parts[1];
-        const state = parts[3];
-        if (state !== '0A') continue; // LISTEN
-        const colonIdx = local.lastIndexOf(':');
-        if (colonIdx < 0) continue;
-        const ipHex = local.slice(0, colonIdx);
-        const portHex = local.slice(colonIdx + 1);
-        const port = parseInt(portHex, 16);
-        if (!Number.isInteger(port) || port <= 0 || port >= 65536) continue;
-        if (port === 8082) continue;
-
-        // Loopback in /proc/net/tcp is little-endian: 127.0.0.1 -> "0100007F"
-        // /proc/net/tcp6 loopback is "00000000000000000000000001000000"
-        if (ipHex.toUpperCase() === '0100007F') continue;
-        if (ipHex === '00000000000000000000000001000000') continue;
-
-        ports.add(port);
-      }
-
-      return Array.from(ports).sort((a, b) => a - b);
+      return this.parseListeningPorts(await this.streamToString(stream));
     } catch (err) {
       console.error(`getListeningPorts(${projectId}) failed:`, err.message);
       return [];
@@ -2630,5 +1589,4 @@ fi`.trim();
   }
 }
 
-module.exports = new DockerService();
-module.exports.sizeToBytes = sizeToBytes;
+module.exports = DockerRuntime;
