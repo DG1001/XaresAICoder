@@ -3,7 +3,7 @@
 # XaresAICoder Smoke Test
 # Exercises a running installation end to end through nginx: login (incl. the
 # per-client limit behind a reverse proxy), workspace lifecycle, resources
-# (incl. the rebuild for shared memory), group users, network isolation, both
+# (incl. the rebuild for shared memory), cloning, group users, network isolation, both
 # proxies, Forgejo and, with --backup, backup.sh with a restore. Run by CI after
 # ./deploy.sh
 # (.github/workflows/smoke-test.yml); also works against a local installation
@@ -49,6 +49,7 @@ FAILED=0
 CREATED=()         # workspaces to delete on exit
 FORGEJO_USERS=()   # their Forgejo users, purged on exit
 GROUP_USERS=()     # group user ids, deleted on exit
+CLONE_PASSWORD=""   # JSON body with the password of the clone
 COOKIES=$(mktemp)
 GROUP_COOKIES=$(mktemp)
 BACKUP_DIR=""
@@ -192,12 +193,27 @@ forgejo_user_of() {
         sed -n 's/^FORGEJO_USER=//p'
 }
 
+# delete_workspace WORKSPACE_ID [JSON] - JSON: the password of a protected workspace
 delete_workspace() {
     local id="$1" kept=() other
-    api DELETE "/projects/$id"
+    api DELETE "/projects/$id" "${2:-}"
     for other in "${CREATED[@]}"; do [ "$other" = "$id" ] || kept+=("$other"); done
     CREATED=("${kept[@]+"${kept[@]}"}")
     [ "$STATUS" = 200 ]
+}
+
+# Volumes with the files of a workspace, one per line
+volumes_of() {
+    docker volume ls -q --filter "label=xares-aicoder.workspace=$1" | sort
+}
+
+# A file on each volume, one in the container and a credential in the home
+write_markers() {
+    docker exec -u coder "workspace-$1" sh -c \
+        'echo files > /workspace/zz-marker; echo home > ~/zz-marker; echo layer > /opt/ai-tools/zz-marker; echo "machine zz" >> ~/.netrc'
+}
+markers() {
+    docker exec -u coder "workspace-$1" sh -c 'cat /workspace/zz-marker ~/zz-marker /opt/ai-tools/zz-marker' 2>/dev/null | tr '\n' ' '
 }
 
 # HTTP status of a request from inside a workspace (its own proxy settings)
@@ -210,7 +226,8 @@ ws_http_code() {
 cleanup() {
     local id user
     for id in "${CREATED[@]+"${CREATED[@]}"}"; do
-        api DELETE "/projects/$id"
+        # The password only matters for the clone
+        api DELETE "/projects/$id" "$CLONE_PASSWORD"
     done
     for user in "${FORGEJO_USERS[@]+"${FORGEJO_USERS[@]}"}"; do
         forgejo_api DELETE "/admin/users/$user?purge=true" >/dev/null
@@ -279,12 +296,16 @@ if create_workspace zz-smoke-direct none; then
         user=$(forgejo_user_of "$id")
         check "Own Forgejo user ${user:-missing}" forgejo_user_exists "$user"
     fi
+    volumes=$(volumes_of "$id")
+    check "Files on two volumes ($(echo $volumes))" [ "$(wc -l <<< "$volumes")" = 2 ]
+    write_markers "$id"
     api POST "/projects/$id/stop?wait=true"
     check "Stop with wait (HTTP $STATUS)" [ "$STATUS" = 200 ]
     check "Container stopped" [ "$(docker inspect -f '{{.State.Running}}' "workspace-$id")" = false ]
     api POST "/projects/$id/start"
     check "Start (HTTP $STATUS)" [ "$STATUS" = 200 ]
     check "Running again" wait_running "$id"
+    check "Files kept after stop and start" [ "$(markers "$id")" = "files home layer " ]
 
     section "Workspace resources"
     shm_kb() { docker exec "workspace-$id" df -k /dev/shm | awk 'NR==2 {print $2}'; }
@@ -294,15 +315,35 @@ if create_workspace zz-smoke-direct none; then
     check "Shared memory 64 MB by default ($(shm_kb) KB)" [ "$(shm_kb)" = 65536 ]
     api PUT "/projects/$id/resources" '{"shmSize":"4g"}'
     check "Shared memory above the memory limit refused (HTTP $STATUS)" [ "$STATUS" = 400 ]
-    docker exec -u coder "workspace-$id" sh -c 'echo kept > /workspace/zz-rebuild-marker'
     api PUT "/projects/$id/resources?wait=true" '{"shmSize":"1g"}'
     check "Rebuilt for 1 GB shared memory (HTTP $STATUS, $(json 'd.get("message")'))" [ "$STATUS" = 200 ]
     check "Running after the rebuild" wait_running "$id"
     check "Shared memory 1 GB ($(shm_kb) KB)" [ "$(shm_kb)" = 1048576 ]
-    check "Files kept" [ "$(docker exec "workspace-$id" cat /workspace/zz-rebuild-marker 2>/dev/null)" = kept ]
+    check "Files kept" [ "$(markers "$id")" = "files home layer " ]
+    check "Same volumes" [ "$(volumes_of "$id")" = "$volumes" ]
     api PUT "/projects/$id/resources" '{"memoryLimit":"1g"}'
     check "Memory limit changed right away (HTTP $STATUS)" [ "$STATUS" = 200 ]
     check "Memory limit in Docker" [ "$(docker inspect -f '{{.HostConfig.Memory}}' "workspace-$id")" = 1073741824 ]
+
+    section "Clone"
+    CLONE_PASSWORD=$(python3 -c 'import json, secrets; print(json.dumps({"password": secrets.token_urlsafe(12)}))')
+    api POST "/projects/$id/clone" '{"count":1}'
+    check "Clone without a password refused (HTTP $STATUS)" [ "$STATUS" = 400 ]
+    api POST "/projects/$id/clone" "${CLONE_PASSWORD/%\}/, \"count\": 1\}}"
+    clone=$(json 'd["clones"][0]["projectId"]')
+    check "Clone accepted (HTTP $STATUS)" [ -n "$clone" ]
+    if [ -n "$clone" ]; then
+        CREATED+=("$clone")
+        check "Clone running" wait_running "$clone"
+        user=$(forgejo_user_of "$clone")
+        [ -z "$user" ] || FORGEJO_USERS+=("$user")
+        check "Clone has the files of the source" [ "$(markers "$clone")" = "files home layer " ]
+        check "Clone without the source's credentials" \
+            docker exec "workspace-$clone" sh -c '! grep -qs "machine zz" /home/coder/.netrc'
+        check "Source running, not paused" \
+            [ "$(docker inspect -f '{{.State.Running}} {{.State.Paused}}' "workspace-$id")" = "true false" ]
+        check "Delete the clone" delete_workspace "$clone" "$CLONE_PASSWORD"
+    fi
 
     section "Group users"
     api PUT "/projects/$id/group" '{"group":"zz-smoke-group"}'
@@ -345,6 +386,7 @@ if create_workspace zz-smoke-direct none; then
 
     check "Delete" delete_workspace "$id"
     check "Container removed" container_gone "workspace-$id"
+    check "Volumes removed" [ -z "$(volumes_of "$id")" ]
     check "Snapshot images removed" [ -z "$(docker images -q "workspace-rebuild-$id")" ]
 fi
 
